@@ -22,6 +22,25 @@ services:
       timeout: 3s
       retries: 10
 
+  rabbitmq:
+    image: rabbitmq:4-management             # "-management" adds the web UI on 15672
+    hostname: rabbitmq                       # RabbitMQ keys its data directory by node name (rabbit@<hostname>);
+                                             # without a fixed hostname a recreated container ignores the volume
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}      # the default guest/guest only works from localhost
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}  # read only when the volume is first created (like POSTGRES_*)
+    volumes:
+      - rabbitmqdata:/var/lib/rabbitmq       # durable queues and their messages survive restarts
+    ports:
+      - "5672:5672"                          # AMQP, for the API/worker run with `dotnet run` on the host
+      - "15672:15672"                        # management UI: http://localhost:15672
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s                      # RabbitMQ boots slower than Postgres; failures in this window don't count
+
   migrate:
     build:
       context: .
@@ -38,6 +57,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully   # wait until migrate exited with code 0
+      rabbitmq:
+        condition: service_healthy                  # the API publishes to RabbitMQ (from step 4 on)
     environment: *app-env
     ports:
       - "8080:8080"
@@ -52,3 +73,4 @@ services:
 
 volumes:
   pgdata:
+  rabbitmqdata:
