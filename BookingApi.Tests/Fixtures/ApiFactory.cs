@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Wolverine;
 
 namespace BookingApi.Tests.Fixtures;
 
@@ -17,8 +18,10 @@ public static class TestJwt
 }
 
 // The real application, in memory, wired to the Testcontainers Postgres instead of the dev database.
-public class ApiFactory(string connectionString) : WebApplicationFactory<Program>
+public class ApiFactory : WebApplicationFactory<Program>
 {
+    private readonly string _connectionString;
+
     static ApiFactory()
     {
         // Environment variables are loaded by WebApplication.CreateBuilder before any line of Program.cs runs,
@@ -29,6 +32,20 @@ public class ApiFactory(string connectionString) : WebApplicationFactory<Program
         Environment.SetEnvironmentVariable("JwtSettings__Issuer", TestJwt.Issuer);
         Environment.SetEnvironmentVariable("JwtSettings__Audience", TestJwt.Audience);
         Environment.SetEnvironmentVariable("JwtSettings__ExpiryMinutes", "60");
+
+        // Program.cs requires a RabbitMQ connection string; it is never used, because ConfigureWebHost disables
+        // every external Wolverine transport.
+        Environment.SetEnvironmentVariable("ConnectionStrings__RabbitMq", "amqp://localhost");
+    }
+
+    public ApiFactory(string connectionString)
+    {
+        _connectionString = connectionString;
+
+        // Wolverine's message storage reads this connection string while Program.cs registers services, before
+        // ConfigureWebHost runs, so it has to arrive the same way as the JWT settings. Every factory uses the one
+        // shared test container, so the process-wide value is the same for all of them.
+        Environment.SetEnvironmentVariable("ConnectionStrings__DefaultConnection", connectionString);
     }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -47,7 +64,7 @@ public class ApiFactory(string connectionString) : WebApplicationFactory<Program
             foreach (var descriptor in databaseDescriptors) services.Remove(descriptor);
 
             services.AddDbContext<AppDbContext>(options =>
-                options.UseNpgsql(connectionString).UseSnakeCaseNamingConvention());
+                options.UseNpgsql(_connectionString).UseSnakeCaseNamingConvention());
 
             // 2. No expiration job. It sweeps once at startup using the real clock, against a database shared
             //    with every other test class, and could expire rows those tests are relying on.
@@ -56,6 +73,10 @@ public class ApiFactory(string connectionString) : WebApplicationFactory<Program
                     && d.ImplementationType == typeof(WaitlistExpirationService))
                 .ToList();
             foreach (var descriptor in jobDescriptors) services.Remove(descriptor);
+
+            // 3. No RabbitMQ. Published messages are still written to the outbox tables in the test database, but
+            //    nothing is sent, so the tests need no broker (and never reach a developer's local one).
+            services.DisableAllExternalWolverineTransports();
         });
     }
 }

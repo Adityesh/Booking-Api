@@ -16,6 +16,7 @@ builder.Services.ConfigureScopedService();
 builder.Services.ConfigureValidation();
 builder.Services.ConfigureBackgroundServices();
 builder.Services.ConfigureAppOptions(builder.Configuration);
+builder.ConfigureMessaging();
 
 var app = builder.Build();
 

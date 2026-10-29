@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using BookingApi.Contracts.Events;
 using BookingApi.Data;
 using BookingApi.Jobs;
 using BookingApi.Service;
@@ -8,6 +9,10 @@ using FluentValidation;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using Wolverine;
+using Wolverine.EntityFrameworkCore;
+using Wolverine.Postgresql;
+using Wolverine.RabbitMQ;
 
 namespace BookingApi.Helpers;
 
@@ -75,6 +80,7 @@ public static class ConfigureService
             services.AddScoped<IReportService, ReportService>();
             services.AddScoped<IAdminService, AdminService>();
             services.AddScoped<IRefreshTokenService, RefreshTokenService>();
+            services.AddScoped<IEventOutbox, WolverineOutbox>();
         }
 
         public void ConfigureValidation()
@@ -94,6 +100,29 @@ public static class ConfigureService
                 .Validate(o => o.LifetimeDays > 0 && o.AbsoluteLifetimeDays >= o.LifetimeDays && o.ReuseGraceSeconds >= 0,
                     "RefreshToken settings are invalid")
                 .ValidateOnStart();
+        }
+
+
+    }
+
+    extension(WebApplicationBuilder builder)
+    {
+        public void ConfigureMessaging()
+        {
+            var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
+            var rabbitMqUri = builder.Configuration.GetConnectionString("RabbitMq");
+            builder.Host.UseWolverine(opts =>
+            {
+                opts.PersistMessagesWithPostgresql(connectionString ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection is not configured"), "wolverine");
+                opts.UseEntityFrameworkCoreTransactions();
+                opts.UseRabbitMq(new Uri(rabbitMqUri ?? throw new InvalidOperationException("ConnectionStrings:RabbitMq is not configured"))).AutoProvision();
+                opts.PublishMessage<BookingCancelledByAdmin>().ToRabbitExchange("booking-cancelled-by-admin")
+                    .UseDurableOutbox();
+                opts.PublishMessage<WaitlistEntryExpired>().ToRabbitExchange("waitlist-entry-expired")
+                    .UseDurableOutbox();
+                opts.PublishMessage<WaitlistEntryPromoted>().ToRabbitExchange("waitlist-entry-promoted")
+                    .UseDurableOutbox();
+            });
         }
     }
 

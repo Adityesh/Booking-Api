@@ -1,5 +1,6 @@
 x-app-env: &app-env                    # a YAML "anchor": define the settings once, reuse them below
   ConnectionStrings__DefaultConnection: Host=db;Port=5432;Database=${POSTGRES_DB};Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD}
+  ConnectionStrings__RabbitMq: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672
   JwtSettings__Key: ${JWT_KEY}
   JwtSettings__Issuer: ${JWT_ISSUER}
   JwtSettings__Audience: ${JWT_AUDIENCE}
