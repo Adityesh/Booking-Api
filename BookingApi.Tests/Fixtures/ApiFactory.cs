@@ -22,6 +22,9 @@ public class ApiFactory : WebApplicationFactory<Program>
 {
     private readonly string _connectionString;
 
+    // The built host, for Wolverine's message tracking (TrackActivity is an IHost extension).
+    public IHost AppHost { get; private set; } = null!;
+
     static ApiFactory()
     {
         // Environment variables are loaded by WebApplication.CreateBuilder before any line of Program.cs runs,
@@ -46,6 +49,12 @@ public class ApiFactory : WebApplicationFactory<Program>
         // ConfigureWebHost runs, so it has to arrive the same way as the JWT settings. Every factory uses the one
         // shared test container, so the process-wide value is the same for all of them.
         Environment.SetEnvironmentVariable("ConnectionStrings__DefaultConnection", connectionString);
+    }
+
+    protected override IHost CreateHost(IHostBuilder builder)
+    {
+        AppHost = base.CreateHost(builder);
+        return AppHost;
     }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)

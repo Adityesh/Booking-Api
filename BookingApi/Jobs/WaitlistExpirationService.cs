@@ -1,3 +1,4 @@
+using BookingApi.Contracts.Events;
 using BookingApi.Data;
 using BookingApi.Dto.AuditLog;
 using BookingApi.Service;
@@ -7,22 +8,32 @@ namespace BookingApi.Jobs;
 
 public class WaitlistExpirationService(IServiceScopeFactory scopeFactory, ILogger<WaitlistExpirationService> logger) : BackgroundService
 {
+    private record ExpiredEntryRow(int Id, int UserId, int ResourceId, string ResourceName, DateTime RequestedStartTime, DateTime RequestedEndTime);
+
     // The sweep itself, separate from the loop so it can be tested with a fixed "now".
-    public static async Task<List<int>> ExpireStaleEntriesAsync(AppDbContext context, IAuditLogService auditLogService, DateTime now, CancellationToken token)
+    public static async Task<List<int>> ExpireStaleEntriesAsync(AppDbContext context, IEventOutbox eventOutbox, IAuditLogService auditLogService, DateTime now, CancellationToken token)
     {
         await using var transaction = await context.Database.BeginTransactionAsync(token);
+        // The join is only there to snapshot the resource name for the event. Every column is qualified (both tables
+        // have an id), and the result columns are snake_case because SqlQuery<T> maps them through the naming convention.
         var result = await context.Database
-            .SqlQuery<int>(
-                $"UPDATE waitlist_entries SET status={nameof(WaitlistStatus.Expired)} WHERE status={nameof(WaitlistStatus.Waiting)} AND requested_start_time <= {now} RETURNING id AS \"Value\"").ToListAsync(token);
-        foreach (var id in result)
+            .SqlQuery<ExpiredEntryRow>(
+                $"""
+                 UPDATE waitlist_entries w SET status = {nameof(WaitlistStatus.Expired)}
+                 FROM resources r
+                 WHERE r.id = w.resource_id AND w.status = {nameof(WaitlistStatus.Waiting)} AND w.requested_start_time <= {now}
+                 RETURNING w.id, w.user_id, w.resource_id, r.name AS resource_name, w.requested_start_time, w.requested_end_time
+                 """).ToListAsync(token);
+        foreach (var row in result)
         {
-            auditLogService.CreateLog(new CreateAuditLogDto(id, null, ActionType.WaitlistEntryExpired));
+            await eventOutbox.PublishAsync(new WaitlistEntryExpired(row.UserId, row.Id, row.ResourceId,
+                row.ResourceName, row.RequestedStartTime, row.RequestedEndTime, now));
+            auditLogService.CreateLog(new CreateAuditLogDto(row.Id, null, ActionType.WaitlistEntryExpired));
         }
 
-        await context.SaveChangesAsync(token);
-        await transaction.CommitAsync(token);
+        await eventOutbox.SaveChangesAndCommitAsync(token);
 
-        return result;
+        return result.Select(x => x.Id).ToList();
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -35,7 +46,8 @@ public class WaitlistExpirationService(IServiceScopeFactory scopeFactory, ILogge
                 using var scope = scopeFactory.CreateScope();
                 var context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
                 var auditLogService = scope.ServiceProvider.GetRequiredService<IAuditLogService>();
-                var expired = await ExpireStaleEntriesAsync(context, auditLogService, DateTime.UtcNow, stoppingToken);
+                var eventOutboxService = scope.ServiceProvider.GetRequiredService<IEventOutbox>();
+                var expired = await ExpireStaleEntriesAsync(context, eventOutboxService, auditLogService, DateTime.UtcNow, stoppingToken);
                 if (expired.Count > 0) logger.LogInformation("Expired {Count} waitlist entries", expired.Count);
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)

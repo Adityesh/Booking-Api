@@ -1,3 +1,4 @@
+using BookingApi.Contracts.Events;
 using BookingApi.Data;
 using BookingApi.Dto.AuditLog;
 using BookingApi.Jobs;
@@ -5,6 +6,7 @@ using BookingApi.Service;
 using BookingApi.Tests.Fixtures;
 using Microsoft.EntityFrameworkCore;
 using Moq;
+using BookingApi.Tests.Helpers;
 
 namespace BookingApi.Tests.Service;
 
@@ -35,11 +37,17 @@ public class WaitlistExpirationTests(PostgresFixture fixture)
         return new AppDbContext(options);
     }
 
-    private async Task<List<int>> SweepAsync(DateTime now)
+    private Task<List<int>> SweepAsync(DateTime now) => SweepAsync(now, new List<object>());
+
+    // The same sweep, collecting what it published.
+    private async Task<List<int>> SweepAsync(DateTime now, List<object> published)
     {
         await using var context = CreateContext();
-        return await WaitlistExpirationService.ExpireStaleEntriesAsync(
-            context, new AuditLogService(context), now, CancellationToken.None);
+        var outbox = new RecordingEventOutbox(context);
+        var swept = await WaitlistExpirationService.ExpireStaleEntriesAsync(
+            context, outbox, new AuditLogService(context), now, CancellationToken.None);
+        published.AddRange(outbox.Published);
+        return swept;
     }
 
     // ---------- seeding ----------
@@ -59,12 +67,12 @@ public class WaitlistExpirationTests(PostgresFixture fixture)
         return user.Id;
     }
 
-    private async Task<int> SeedResourceAsync()
+    private async Task<int> SeedResourceAsync(string name = "Expiry test resource")
     {
         await using var context = CreateContext();
         var resource = new ResourceEntity
         {
-            Name = "Expiry test resource",
+            Name = name,
             Type = ResourceType.Room,
             Capacity = 1,
             IsActive = true
@@ -139,6 +147,38 @@ public class WaitlistExpirationTests(PostgresFixture fixture)
     }
 
     [Fact]
+    public async Task Sweep_PublishesOneWaitlistEntryExpiredPerExpiredEntry_WithItsOwnResourcesName()
+    {
+        // Two resources with different names: a sweep that joins resources without matching them to the entry
+        // would put the same (arbitrary) name on both events.
+        var now = NewNow();
+        var firstUser = await SeedUserAsync();
+        var secondUser = await SeedUserAsync();
+        var roomA = await SeedResourceAsync("Room A");
+        var roomB = await SeedResourceAsync("Room B");
+        var entryA = await SeedEntryAsync(roomA, firstUser, now.AddHours(-3));
+        var entryB = await SeedEntryAsync(roomB, secondUser, now.AddHours(-1));
+        var upcoming = await SeedEntryAsync(roomA, firstUser, FarFuture());
+        var published = new List<object>();
+
+        await SweepAsync(now, published);
+
+        var events = published.Select(m => Assert.IsType<WaitlistEntryExpired>(m)).ToList();
+        Assert.Equal(2, events.Count);
+        Assert.DoesNotContain(events, e => e.WaitlistEntryId == upcoming);
+
+        var a = Assert.Single(events, e => e.WaitlistEntryId == entryA);
+        Assert.Equal((firstUser, roomA, "Room A"), (a.UserId, a.ResourceId, a.ResourceName));
+        Assert.Equal((now.AddHours(-3), now.AddHours(-2)), (a.RequestedStartTime, a.RequestedEndTime));
+
+        var b = Assert.Single(events, e => e.WaitlistEntryId == entryB);
+        Assert.Equal((secondUser, roomB, "Room B"), (b.UserId, b.ResourceId, b.ResourceName));
+        Assert.Equal((now.AddHours(-1), now), (b.RequestedStartTime, b.RequestedEndTime));
+
+        Assert.All(events, e => Assert.Equal(now, e.OccurredAt));   // the sweep's clock, not the wall clock
+    }
+
+    [Fact]
     public async Task Sweep_LeavesUpcomingEntriesWaiting_AndLogsNothingForThem()
     {
         var now = NewNow();
@@ -210,7 +250,7 @@ public class WaitlistExpirationTests(PostgresFixture fixture)
             {
                 await Assert.ThrowsAsync<InvalidOperationException>(() =>
                     WaitlistExpirationService.ExpireStaleEntriesAsync(
-                        context, failingAudit.Object, now, CancellationToken.None));
+                        context, new RecordingEventOutbox(context), failingAudit.Object, now, CancellationToken.None));
             }
 
             // The UPDATE ran inside the transaction, so it must have been rolled back with it.

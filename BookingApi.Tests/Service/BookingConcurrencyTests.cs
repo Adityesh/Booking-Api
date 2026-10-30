@@ -3,6 +3,7 @@ using BookingApi.Dto.Booking;
 using BookingApi.Service;
 using BookingApi.Tests.Fixtures;
 using Microsoft.EntityFrameworkCore;
+using BookingApi.Tests.Helpers;
 
 namespace BookingApi.Tests.Service;
 
@@ -28,7 +29,7 @@ public class BookingConcurrencyTests(PostgresFixture fixture)
     // Each racing task builds its own context AND its own audit service on that context, exactly like
     // one HTTP request. Sharing one audit service across tasks would write entries through the wrong context.
     private static BookingService NewBookingService(AppDbContext context) =>
-        new(context, new AuditLogService(context));
+        new(context, new AuditLogService(context), new RecordingEventOutbox(context));
 
     private async Task<UserEntity> SeedUserAsync(UserRole role = UserRole.User)
     {

@@ -4,6 +4,7 @@ using BookingApi.Dto.Waitlist;
 using BookingApi.Service;
 using BookingApi.Tests.Fixtures;
 using Microsoft.EntityFrameworkCore;
+using BookingApi.Tests.Helpers;
 
 namespace BookingApi.Tests.Service;
 
@@ -27,7 +28,7 @@ public class WaitlistServiceTests(PostgresFixture fixture)
 
     // The real audit service on the SAME context, exactly as DI wires it per request.
     private static BookingService NewBookingService(AppDbContext context) =>
-        new(context, new AuditLogService(context));
+        new(context, new AuditLogService(context), new RecordingEventOutbox(context));
 
     private static WaitlistService NewWaitlistService(AppDbContext context) =>
         new(context, new AuditLogService(context));

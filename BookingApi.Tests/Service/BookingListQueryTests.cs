@@ -4,6 +4,7 @@ using BookingApi.Dto.Booking;
 using BookingApi.Service;
 using BookingApi.Tests.Fixtures;
 using Microsoft.EntityFrameworkCore;
+using BookingApi.Tests.Helpers;
 
 namespace BookingApi.Tests.Service;
 
@@ -86,7 +87,7 @@ public class BookingListQueryTests(PostgresFixture fixture)
         BookingStatus? status = null, int page = 1, int pageSize = 20)
     {
         await using var context = CreateContext();
-        var service = new BookingService(context, new AuditLogService(context));
+        var service = new BookingService(context, new AuditLogService(context), new RecordingEventOutbox(context));
         return await service.GetMyBookingsAsync(
             new GetMyBookingDto(Status: status, When: when, Page: page, PageSize: pageSize), userId,
             CancellationToken.None);
@@ -97,7 +98,7 @@ public class BookingListQueryTests(PostgresFixture fixture)
         int pageSize = 20)
     {
         await using var context = CreateContext();
-        var service = new BookingService(context, new AuditLogService(context));
+        var service = new BookingService(context, new AuditLogService(context), new RecordingEventOutbox(context));
         return await service.GetAdminBookingsAsync(
             new GetAdminBookingDto(UserId: userId, ResourceId: resourceId, Status: status, From: from, To: to,
                 Page: page, PageSize: pageSize),

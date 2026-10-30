@@ -1,9 +1,11 @@
+using BookingApi.Contracts.Events;
 using BookingApi.Data;
 using BookingApi.Dto.Booking;
 using BookingApi.Dto.Waitlist;
 using BookingApi.Service;
 using BookingApi.Tests.Fixtures;
 using Microsoft.EntityFrameworkCore;
+using BookingApi.Tests.Helpers;
 
 namespace BookingApi.Tests.Service;
 
@@ -23,7 +25,16 @@ public class BookingServiceTests(PostgresFixture fixture)
     }
 
     // The real audit service on the SAME context, exactly as DI wires it per request.
-    private static BookingService BookingServiceFor(AppDbContext context) => new(context, new AuditLogService(context));
+    private static BookingService BookingServiceFor(AppDbContext context) =>
+        new(context, new AuditLogService(context), new RecordingEventOutbox(context));
+
+    // The same wiring, keeping hold of the outbox so a test can see what the service published.
+    private static (BookingService Service, RecordingEventOutbox Outbox) BookingServiceWithOutbox(AppDbContext context)
+    {
+        var outbox = new RecordingEventOutbox(context);
+        return (new BookingService(context, new AuditLogService(context), outbox), outbox);
+    }
+
     private static WaitlistService WaitlistServiceFor(AppDbContext context) => new(context, new AuditLogService(context));
 
     // ---------- seeding (every test gets a fresh resource and fresh users, so tests never interfere) ----------
@@ -409,6 +420,165 @@ public class BookingServiceTests(PostgresFixture fixture)
 
         var entry = Assert.Single(await EntriesByUserAsync(ownerId));
         Assert.Equal(ActionType.BookingCancelled, entry.Action);
+    }
+
+    // ======================= Published events =======================
+
+    [Fact]
+    public async Task CancelAsync_ByAdminOnSomeoneElsesBooking_PublishesBookingCancelledByAdmin_AddressedToTheOwner()
+    {
+        var ownerId = await SeedUserAsync();
+        var adminId = await SeedUserAsync(UserRole.Admin);
+        var resourceId = await SeedResourceAsync(capacity: 1);
+        var bookingId = await SeedBookingAsync(resourceId, ownerId, Slot, Slot.AddHours(1));
+        var before = DateTime.UtcNow;
+
+        RecordingEventOutbox outbox;
+        await using (var context = CreateContext())
+        {
+            (var service, outbox) = BookingServiceWithOutbox(context);
+            await service.CancelAsync(bookingId, adminId, isAdmin: true, CancellationToken.None);
+        }
+
+        var message = Assert.IsType<BookingCancelledByAdmin>(Assert.Single(outbox.Published));
+        Assert.Equal(ownerId, message.UserId);   // the person to notify, not the admin who acted
+        Assert.Equal(bookingId, message.BookingId);
+        Assert.Equal(resourceId, message.ResourceId);
+        Assert.Equal("Audit test resource", message.ResourceName);
+        Assert.Equal(Slot, message.StartTime);
+        Assert.Equal(Slot.AddHours(1), message.EndTime);
+        Assert.InRange(message.OccurredAt, before, DateTime.UtcNow);
+    }
+
+    [Theory]
+    [InlineData(UserRole.User, false)]
+    [InlineData(UserRole.Admin, true)]   // an admin cancelling their OWN booking is not "cancelled by someone else"
+    public async Task CancelAsync_OwnBooking_PublishesNothing(UserRole role, bool isAdmin)
+    {
+        var ownerId = await SeedUserAsync(role);
+        var resourceId = await SeedResourceAsync(capacity: 1);
+        var bookingId = await SeedBookingAsync(resourceId, ownerId, Slot, Slot.AddHours(1));
+
+        BookingCancellationResult result;
+        RecordingEventOutbox outbox;
+        await using (var context = CreateContext())
+        {
+            (var service, outbox) = BookingServiceWithOutbox(context);
+            result = await service.CancelAsync(bookingId, ownerId, isAdmin, CancellationToken.None);
+        }
+
+        Assert.Equal(BookingCancellationResult.Success, result);   // control: the cancellation itself happened
+        Assert.Empty(outbox.Published);
+    }
+
+    [Fact]
+    public async Task CancelAsync_FreeingRoomForTwoWaiters_PublishesOnePromotionPerEntry_WithTheNewBookings()
+    {
+        // Same layout as the audit test above: one cancellation frees room for both waiters.
+        var ownerId = await SeedUserAsync();
+        var firstWaiterId = await SeedUserAsync();
+        var secondWaiterId = await SeedUserAsync();
+        var resourceId = await SeedResourceAsync(capacity: 1);
+        var bookingId = await SeedBookingAsync(resourceId, ownerId, Slot, Slot.AddHours(2));
+        var now = DateTime.UtcNow;
+        var firstEntryId = await SeedWaitlistEntryAsync(resourceId, firstWaiterId, Slot, Slot.AddHours(1), now);
+        var secondEntryId = await SeedWaitlistEntryAsync(resourceId, secondWaiterId, Slot.AddHours(1), Slot.AddHours(2), now.AddSeconds(1));
+
+        RecordingEventOutbox outbox;
+        await using (var context = CreateContext())
+        {
+            (var service, outbox) = BookingServiceWithOutbox(context);
+            await service.CancelAsync(bookingId, ownerId, isAdmin: false, CancellationToken.None);
+        }
+
+        // The owner cancelled, so there is no BookingCancelledByAdmin: only the two promotions.
+        var promotions = outbox.Published.Select(m => Assert.IsType<WaitlistEntryPromoted>(m)).ToList();
+        Assert.Equal(2, promotions.Count);
+
+        var first = Assert.Single(promotions, p => p.WaitlistEntryId == firstEntryId);
+        Assert.Equal(firstWaiterId, first.UserId);
+        Assert.Equal(Assert.Single(await BookingIdsAsync(resourceId, firstWaiterId)), first.BookingId);
+        Assert.Equal((Slot, Slot.AddHours(1)), (first.StartTime, first.EndTime));
+
+        var second = Assert.Single(promotions, p => p.WaitlistEntryId == secondEntryId);
+        Assert.Equal(secondWaiterId, second.UserId);
+        Assert.Equal(Assert.Single(await BookingIdsAsync(resourceId, secondWaiterId)), second.BookingId);
+        Assert.Equal((Slot.AddHours(1), Slot.AddHours(2)), (second.StartTime, second.EndTime));
+
+        Assert.All(promotions, p =>
+        {
+            Assert.Equal(resourceId, p.ResourceId);
+            Assert.Equal("Audit test resource", p.ResourceName);
+        });
+    }
+
+    [Fact]
+    public async Task CancelAsync_AlreadyCancelled_PublishesNothingTheSecondTime()
+    {
+        var ownerId = await SeedUserAsync();
+        var adminId = await SeedUserAsync(UserRole.Admin);
+        var resourceId = await SeedResourceAsync(capacity: 1);
+        var bookingId = await SeedBookingAsync(resourceId, ownerId, Slot, Slot.AddHours(1));
+
+        RecordingEventOutbox first, second;
+        await using (var context = CreateContext())
+        {
+            (var service, first) = BookingServiceWithOutbox(context);
+            await service.CancelAsync(bookingId, adminId, isAdmin: true, CancellationToken.None);
+        }
+        await using (var context = CreateContext())
+        {
+            (var service, second) = BookingServiceWithOutbox(context);
+            Assert.Equal(BookingCancellationResult.AlreadyCancelled,
+                await service.CancelAsync(bookingId, adminId, isAdmin: true, CancellationToken.None));
+        }
+
+        Assert.Single(first.Published);   // control: the same call does publish the first time
+        Assert.Empty(second.Published);
+    }
+
+    [Fact]
+    public async Task CancelAsync_TooCloseToStart_PublishesNoPromotion_AndTheEntryKeepsWaiting()
+    {
+        var ownerId = await SeedUserAsync();
+        var waiterId = await SeedUserAsync();
+        var resourceId = await SeedResourceAsync(capacity: 1);
+        var soon = DateTime.UtcNow.AddHours(1);
+        var bookingId = await SeedBookingAsync(resourceId, ownerId, soon, soon.AddHours(1));
+        var entryId = await SeedWaitlistEntryAsync(resourceId, waiterId, soon, soon.AddHours(1), DateTime.UtcNow);
+
+        BookingCancellationResult result;
+        RecordingEventOutbox outbox;
+        await using (var context = CreateContext())
+        {
+            (var service, outbox) = BookingServiceWithOutbox(context);
+            result = await service.CancelAsync(bookingId, ownerId, isAdmin: false, CancellationToken.None);
+        }
+
+        Assert.Equal(BookingCancellationResult.TooCloseToStartTime, result);
+        Assert.Empty(outbox.Published);
+        await using var check = CreateContext();
+        Assert.Equal(WaitlistStatus.Waiting, (await check.WaitlistEntries.AsNoTracking().SingleAsync(w => w.Id == entryId)).Status);
+    }
+
+    [Fact]
+    public async Task CancelAsync_SomeoneElsesBookingAsANormalUser_ReturnsNotFound_AndPublishesNothing()
+    {
+        var ownerId = await SeedUserAsync();
+        var strangerId = await SeedUserAsync();
+        var resourceId = await SeedResourceAsync(capacity: 1);
+        var bookingId = await SeedBookingAsync(resourceId, ownerId, Slot, Slot.AddHours(1));
+
+        BookingCancellationResult result;
+        RecordingEventOutbox outbox;
+        await using (var context = CreateContext())
+        {
+            (var service, outbox) = BookingServiceWithOutbox(context);
+            result = await service.CancelAsync(bookingId, strangerId, isAdmin: false, CancellationToken.None);
+        }
+
+        Assert.Equal(BookingCancellationResult.NotFound, result);
+        Assert.Empty(outbox.Published);
     }
 
     // ======================= Withdraw =======================

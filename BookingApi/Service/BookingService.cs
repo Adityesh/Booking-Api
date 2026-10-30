@@ -1,3 +1,4 @@
+using BookingApi.Contracts.Events;
 using BookingApi.Data;
 using BookingApi.Dto;
 using BookingApi.Dto.AuditLog;
@@ -7,7 +8,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace BookingApi.Service;
 
-public class BookingService(AppDbContext context, IAuditLogService auditLogService) : IBookingService
+public class BookingService(AppDbContext context, IAuditLogService auditLogService, IEventOutbox eventOutbox) : IBookingService
 {
     public async Task<BookingCreationOutcome> CreateAsync(CreateBookingDto dto,
         int userId, CancellationToken token)
@@ -101,7 +102,7 @@ public class BookingService(AppDbContext context, IAuditLogService auditLogServi
         CancellationToken token = default)
     {
         await using var transaction = await context.Database.BeginTransactionAsync(token);
-
+        var now = DateTime.UtcNow;
         try
         {
             // 1. Look up the booking WITHOUT tracking it and make no decisions from it yet.
@@ -130,12 +131,17 @@ public class BookingService(AppDbContext context, IAuditLogService auditLogServi
             }
 
             booking.Status = BookingStatus.Cancelled;
+            if(booking.UserId != userId)
+            {
+                var message = new BookingCancelledByAdmin(booking.UserId, booking.Id, resource.Id, resource.Name, booking.StartTime, booking.EndTime, now);
+                await eventOutbox.PublishAsync(message);
+            }
             auditLogService.CreateLog(new CreateAuditLogDto(booking.Id, userId, ActionType.BookingCancelled));
             await context.SaveChangesAsync(token);
 
-            await PromoteWaitList(resource, token);
+            await PromoteWaitList(resource, now, token);
 
-            await transaction.CommitAsync(token);
+            await eventOutbox.SaveChangesAndCommitAsync(token);
             return BookingCancellationResult.Success;
         }
         catch (Exception)
@@ -225,14 +231,14 @@ public class BookingService(AppDbContext context, IAuditLogService auditLogServi
         return new PagedResult<BookingListItemDto>(dto.Page, dto.PageSize, totalCount, results);
     }
 
-    private async Task PromoteWaitList(ResourceEntity resource, CancellationToken token)
+    private async Task PromoteWaitList(ResourceEntity resource, DateTime currentTime, CancellationToken token)
     {
         // The caller already holds the FOR UPDATE lock on this resource row.
         if (!resource.IsActive) return;
 
         var waitlistEntries = await context.WaitlistEntries
             .Where(w => w.ResourceId == resource.Id && w.Status == WaitlistStatus.Waiting &&
-                        w.RequestedStartTime > DateTime.UtcNow)
+                        w.RequestedStartTime > currentTime)
             .OrderBy(w => w.CreatedAt)
             .ToListAsync(token);
 
@@ -260,6 +266,8 @@ public class BookingService(AppDbContext context, IAuditLogService auditLogServi
             auditLogService.CreateLog(new CreateAuditLogDto(booking.Id, booking.UserId, ActionType.BookingCreated));
 
             entry.Status = WaitlistStatus.Promoted;
+            await eventOutbox.PublishAsync(new WaitlistEntryPromoted(entry.UserId, entry.Id, booking.Id, resource.Id,
+                resource.Name, booking.StartTime, booking.EndTime, currentTime));
             auditLogService.CreateLog(new CreateAuditLogDto(entry.Id, entry.UserId, ActionType.WaitlistEntryPromoted));
             await context.SaveChangesAsync(token);
         }
