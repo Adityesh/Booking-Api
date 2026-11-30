@@ -3,4 +3,5 @@
   <Project Path="BookingApi.LoadTests/BookingApi.LoadTests.csproj" />
   <Project Path="BookingApi.Tests/BookingApi.Tests.csproj" />
   <Project Path="BookingApi/BookingApi.csproj" />
+  <Project Path="BookingApi.Notifications/BookingApi.Notifications.csproj" />
 </Solution>
