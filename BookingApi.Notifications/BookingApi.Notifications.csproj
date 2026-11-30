@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk.Worker">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UserSecretsId>dotnet-BookingApi.Notifications-0d30ac56-1185-429a-ba09-0464f9725a5f</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.5" />
+    <PackageReference Include="WolverineFx.Postgresql" Version="6.57.0" />
+    <PackageReference Include="WolverineFx.RabbitMQ" Version="6.57.0" />
+    <PackageReference Include="WolverineFx.RuntimeCompilation" Version="6.57.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BookingApi.Contracts\BookingApi.Contracts.csproj" />
+  </ItemGroup>
+</Project>
