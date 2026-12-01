@@ -9,7 +9,7 @@ namespace BookingApi.Service;
 
 public class AdminService(AppDbContext context, IValidator<RegisterDto> validator) : IAdminService
 {
-    public async Task<AdminCreationResult> CreateAdmin(string userName, string email, string password, CancellationToken token = default)
+    public async Task<AdminCreationResult> CreateAdmin(string userName, string password, string email, CancellationToken token = default)
     {
         // Same rules as public registration (format, password rules, BCrypt 72-byte limit).
         var validation = await validator.ValidateAsync(new RegisterDto( userName, email, password), token);
