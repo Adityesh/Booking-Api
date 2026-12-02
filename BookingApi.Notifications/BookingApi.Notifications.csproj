@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.5" />
+    <PackageReference Include="WolverineFx.EntityFrameworkCore" Version="6.57.0" />
     <PackageReference Include="WolverineFx.Postgresql" Version="6.57.0" />
     <PackageReference Include="WolverineFx.RabbitMQ" Version="6.57.0" />
     <PackageReference Include="WolverineFx.RuntimeCompilation" Version="6.57.0" />
