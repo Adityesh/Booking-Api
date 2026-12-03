@@ -71,6 +71,19 @@ services:
       - api
     ports:
       - "3000:80"
+    
+  worker:
+    build:
+      context: .
+      dockerfile: BookingApi.Notifications/Dockerfile
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+    environment: *app-env
+    restart: unless-stopped
+      
 
 volumes:
   pgdata:

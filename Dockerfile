@@ -5,10 +5,14 @@ WORKDIR /src
 
 COPY BookingApi/BookingApi.csproj BookingApi/
 COPY BookingApi.Contracts/BookingApi.Contracts.csproj BookingApi.Contracts/
+COPY BookingApi.Notifications.Data/BookingApi.Notifications.Data.csproj BookingApi.Notifications.Data/
 RUN dotnet restore BookingApi/BookingApi.csproj
+# The API does not reference the notifications data library; only the migrate stage needs it.
+RUN dotnet restore BookingApi.Notifications.Data/BookingApi.Notifications.Data.csproj
 
 COPY BookingApi/ BookingApi/
 COPY BookingApi.Contracts/ BookingApi.Contracts
+COPY BookingApi.Notifications.Data/ BookingApi.Notifications.Data/
 RUN dotnet publish BookingApi/BookingApi.csproj -c Release -o /app/publish --no-restore
 
 # RUN MIGRATIONS FOR DB
@@ -18,13 +22,21 @@ FROM build AS migrate
 RUN dotnet tool install --global dotnet-ef --version 10.*
 ENV PATH="${PATH}:/root/.dotnet/tools"
 
-# Compile all migrations into one self-contained executable
+# Compile each DbContext's migrations into its own self-contained executable (one bundle holds one context)
 RUN dotnet ef migrations bundle \
       --project BookingApi/BookingApi.csproj \
       --self-contained -r linux-x64 \
       --output /app/efbundle --force
 
-ENTRYPOINT ["/app/efbundle"]
+# The worker's schema ("notifications"), same database, its own migrations history table
+RUN dotnet ef migrations bundle \
+      --project BookingApi.Notifications.Data/BookingApi.Notifications.Data.csproj \
+      --self-contained -r linux-x64 \
+      --output /app/efbundle-notifications --force
+
+# Run both in order; set -e stops at the first failure, so compose sees a non-zero exit and
+# neither the api nor the worker starts against a half-migrated database.
+ENTRYPOINT ["/bin/sh", "-c", "set -e; /app/efbundle; /app/efbundle-notifications"]
 
 
 # BUILD RUNTIME
