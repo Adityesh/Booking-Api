@@ -5,9 +5,12 @@ namespace BookingApi.Notifications.Data;
 public class NotificationsDbContext(DbContextOptions<NotificationsDbContext> options) : DbContext(options)
 {
     public DbSet<NotificationEntity> Notifications => Set<NotificationEntity>();
+    public DbSet<UserContact> UserContacts => Set<UserContact>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.Entity<UserContact>().HasNoKey().ToView("user_contacts");
+        
         modelBuilder.HasDefaultSchema("notifications");
         
         modelBuilder.Entity<NotificationEntity>()
