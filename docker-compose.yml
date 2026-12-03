@@ -83,7 +83,19 @@ services:
         condition: service_healthy
     environment: *app-env
     restart: unless-stopped
-      
+    
+  mailpit:
+    image: axllent/mailpit:v1.34.1           # pinned, like postgres:17: an image update shouldn't change the stack silently
+    restart: unless-stopped
+    # No volume on purpose: test mail lives in memory and is gone after `docker compose down`.
+    ports:
+      - "8025:8025"                          # web inbox: http://localhost:8025
+      - "1025:1025"                          # SMTP: the worker uses mailpit:1025 in compose, localhost:1025 from the host
+    environment:
+      MP_MAX_MESSAGES: 5000                  # oldest mail is deleted beyond this
+      MP_SMTP_AUTH_ACCEPT_ANY: 1             # dev only: accept any SMTP credentials...
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1         # ...over a plain, non-TLS connection
+
 
 volumes:
   pgdata:

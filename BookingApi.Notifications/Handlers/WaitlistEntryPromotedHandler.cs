@@ -1,6 +1,7 @@
 ﻿using BookingApi.Contracts.Events;
 using BookingApi.Notifications.Data;
 using BookingApi.Notifications.Formatting;
+using BookingApi.Notifications.Messages;
 using Microsoft.EntityFrameworkCore;
 using Wolverine;
 
@@ -8,18 +9,21 @@ namespace BookingApi.Notifications.Handlers;
 
 public class WaitlistEntryPromotedHandler
 {
-    public async Task Handle(WaitlistEntryPromoted message, Envelope envelope,
+    public async Task<SendNotificationEmail?> Handle(WaitlistEntryPromoted message, Envelope envelope,
         NotificationsDbContext db, ILogger<WaitlistEntryPromotedHandler> logger,
         CancellationToken token)
     {
         var notificationMessage = NotificationText.WaitlistEntryPromoted(message);
         var messageId = envelope.Id;
 
-        var inserted = await db.Database.ExecuteSqlInterpolatedAsync($"""
+        var insertedIds = await db.Database.SqlQuery<int>($"""
                               INSERT INTO notifications.notifications (user_id, message_id, type, message, created_at)
                               VALUES ({message.UserId}, {messageId}, {nameof(NotificationType.WaitlistEntryPromoted)}, {notificationMessage}, {message.OccurredAt})
                               ON CONFLICT (message_id) DO NOTHING
-                              """, token);
+                              RETURNING id AS "Value"
+                              """).ToListAsync(token);
+        // No row back = ON CONFLICT skipped it: a redelivered message, so no second email either.
+        int? notificationId = insertedIds.Count == 1 ? insertedIds[0] : null;
 
         logger.LogInformation(
             "WaitlistEntryPromoted: entry {WaitlistEntryId} of user {UserId} became booking {BookingId} " +
@@ -27,6 +31,9 @@ public class WaitlistEntryPromotedHandler
             "message {MessageId}, notification {Outcome}",
             message.WaitlistEntryId, message.UserId, message.BookingId, message.ResourceName, message.ResourceId,
             message.StartTime, message.EndTime, message.OccurredAt,
-            messageId, inserted == 1 ? "created" : "skipped (duplicate)");
+            messageId, notificationId is null ? "skipped (duplicate)" : $"{notificationId} created");
+
+        // Cascaded: saved in this handler's transaction, delivered to the durable local queue after commit.
+        return notificationId is null ? null : new SendNotificationEmail(notificationId.Value);
     }
 }

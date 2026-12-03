@@ -1,6 +1,7 @@
 using BookingApi.Contracts.Constants;
 using BookingApi.Notifications.Constants;
 using BookingApi.Notifications.Data;
+using BookingApi.Notifications.Messages;
 using Microsoft.EntityFrameworkCore;
 using Wolverine;
 using Wolverine.EntityFrameworkCore;
@@ -30,6 +31,8 @@ builder.UseWolverine(opts =>
     opts.ListenToRabbitQueue(Queues.WaitlistEntryPromoted).UseDurableInbox();
     opts.UseEntityFrameworkCoreTransactions();
     opts.Policies.AutoApplyTransactions();
+    opts.PublishMessage<SendNotificationEmail>().ToLocalQueue("notification-emails");
+    opts.LocalQueue("notification-emails").UseDurableInbox();
 
 });
 
