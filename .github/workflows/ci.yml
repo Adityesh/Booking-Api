@@ -49,5 +49,8 @@ jobs:
         run: docker build --target final -t bookingapi:ci .
       - name: Build migration image
         run: docker build --target migrate -t bookingapi-migrate:ci .
+      - name: Build notifications worker image
+        # Context is the repo root (like compose): the worker's Dockerfile copies the Contracts and Data projects too.
+        run: docker build -f BookingApi.Notifications/Dockerfile -t bookingapi-worker:ci .
       - name: Build web image
         run: docker build -t bookingapi-web:ci web
