@@ -1,270 +1,256 @@
-# BookingApi
+<div align="center">
 
-A resource-booking system (rooms, equipment, anything with a capacity): a REST API built with **ASP.NET Core on .NET 10**, **EF Core** and **PostgreSQL**, and a **React + TypeScript** single-page app on top of it. The whole stack starts with one `docker compose up`.
+# 📅 BookingApi
 
-It started as a Month 3 portfolio project, and it is deliberately about the parts of backend work that are easy to get wrong: **concurrency, transactional integrity, authorization and honest testing**, rather than CRUD breadth.
+### A booking system you can't overbook, even when 800 people click "Book" at the same time.
 
-**The headline result:** under 800 concurrent requests against a resource with capacity 3, the first implementation accepted **290 bookings**. After the fix it accepts **exactly 3**. The full story is [below](#the-concurrency-bug-290--3).
+[![CI](https://github.com/Adityesh/Booking-Api/actions/workflows/ci.yml/badge.svg)](https://github.com/Adityesh/Booking-Api/actions/workflows/ci.yml)
+![.NET 10](https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1?logo=postgresql&logoColor=white)
+![RabbitMQ](https://img.shields.io/badge/RabbitMQ-4-FF6600?logo=rabbitmq&logoColor=white)
+![React 19](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
+![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white)
 
-![CI](https://github.com/<you>/<repo>/actions/workflows/ci.yml/badge.svg)
+**ASP.NET Core API · React SPA · event-driven notifications worker · one `docker compose up`**
 
----
-
-## Contents
-
-- [What it does](#what-it-does)
-- [Tech stack](#tech-stack)
-- [Run it locally](#run-it-locally)
-- [Run it with Docker](#run-it-with-docker)
-- [The web app](#the-web-app)
-- [API overview](#api-overview)
-- [Architecture](#architecture)
-- [The concurrency bug: 290 → 3](#the-concurrency-bug-290--3)
-- [Key design decisions](#key-design-decisions)
-- [Testing](#testing)
-- [Security notes](#security-notes)
-- [Known trade-offs](#known-trade-offs)
-- [Project status and roadmap](#project-status-and-roadmap)
+</div>
 
 ---
 
-## What it does
+## ⚡ The 30-second version
 
-- **Resources**: a single unified entity with a `Capacity`. Rooms and equipment are the same thing to the booking logic. `Type` is only a label.
-- **Bookings**: a user books a time window on a resource. Overlap and capacity are checked on every request. Users can cancel their own bookings up to 2 hours before the start; admins can cancel any booking at any time.
-- **Waitlist**: when a resource is full, the request is saved as a waitlist entry. When a booking is cancelled, waiting entries that now fit are promoted automatically, inside the same transaction. Entries whose start time passes are expired by a background job.
-- **Audit log**: every state change (booking, waitlist, resource) is recorded atomically with the change itself, and exposed to admins through a paged, filterable endpoint.
-- **Reports** (admin only): most-booked resources, average booking duration, and bookings per day.
-- **Two roles** (`User`, `Admin`) combined with per-object ownership checks.
+Book rooms, equipment, anything with a capacity. When it's full, you join a waitlist and get booked
+automatically when a place frees up. When something changes that you didn't do yourself, a bell lights up in the
+app and an email lands in your inbox.
 
-## Tech stack
+The interesting part isn't the CRUD. It's the stuff that usually breaks in production:
 
-| Area | Choice |
+| 🧨 The hard problem | 🛠️ How it's solved here |
 |---|---|
-| Runtime | .NET 10 / C# 14 |
-| API | ASP.NET Core controllers, Scalar for API docs (`/scalar/v1` in Development) |
-| Data | PostgreSQL, EF Core, Npgsql, `EFCore.NamingConventions` (snake_case columns) |
-| Auth | JWT bearer, BCrypt.Net-Next for password hashing |
-| Validation | FluentValidation (invoked explicitly in controllers) |
-| Tests | xUnit, Moq, Testcontainers (real PostgreSQL), `WebApplicationFactory` |
-| Load testing | NBomber |
-| Web app | React 19, TypeScript, Vite, TanStack Query, React Router, Tailwind CSS + shadcn/ui |
-| API client | Types generated from the OpenAPI document (`openapi-typescript`), `openapi-fetch` |
-| Web tests | Vitest, React Testing Library, MSW |
-| Serving | nginx (static files + `/api` reverse proxy) |
+| **Overbooking under concurrent load.** The first version accepted **290 bookings for 3 seats.** | `SELECT … FOR UPDATE` row lock. Now **exactly 3**, proven with an NBomber stress test and guarded by concurrency tests. [Read the story ↓](#-the-bug-that-made-this-project-290--3) |
+| **Sending a message *and* saving to the DB, atomically.** A crash in between loses one of them. | **Transactional outbox** (Wolverine + Postgres): the event is written in the same transaction as the booking change. [See the pipeline ↓](#-notifications-outbox--rabbitmq--worker) |
+| **Messages delivered twice.** RabbitMQ is at-least-once. | **Idempotent consumers**: `INSERT … ON CONFLICT DO NOTHING` on the message id, and an `email_sent_at` check before sending. |
+| **"Is this yours?" leaking which ids exist.** | **404, never 403**, for anything that isn't yours. |
+| **Tokens in `localStorage`**, readable by any injected script. | Access token **in memory**; refresh token in an **HttpOnly cookie**, rotated on every use, with reuse detection. |
+| **Tests that pass on a fake database.** | **Real PostgreSQL in Docker** (Testcontainers) for every test that touches transactions or locks. ~480 backend + ~100 frontend tests, green in CI. |
 
 ---
 
-## Run it locally
+## 📚 Contents
 
-**Prerequisites:** .NET 10 SDK, a PostgreSQL instance, and Docker (only needed to run the tests).
-
-```bash
-git clone <repo-url>
-cd BookingApi
-```
-
-**1. Configure secrets.** The app refuses to start without these. They are stored with `dotnet user-secrets`, never in `appsettings.json`:
-
-```bash
-cd BookingApi
-dotnet user-secrets set "ConnectionStrings:DefaultConnection" "Host=localhost;Port=5432;Database=bookingapi;Username=<user>;Password=<password>"
-dotnet user-secrets set "JwtSettings:Key"           "<a random string of at least 32 characters>"
-dotnet user-secrets set "JwtSettings:Issuer"        "bookingapi"
-dotnet user-secrets set "JwtSettings:Audience"      "bookingapi-clients"
-dotnet user-secrets set "JwtSettings:ExpiryMinutes" "60"
-cd ..
-```
-
-**2. Create the database schema:**
-
-```bash
-dotnet tool install --global dotnet-ef     # once, if you don't have it
-dotnet ef database update --project BookingApi
-```
-
-**3. Run the API:**
-
-```bash
-dotnet run --project BookingApi
-# http://localhost:5013   https://localhost:7187
-# API docs: /scalar/v1 (Development only)
-```
-
-**4. Create the first admin.** There is deliberately no public way to become an admin (registration always creates a `User`). The first admin is created by an operator with a command built into the same executable:
-
-```bash
-CreateAdmin__Username="boss_01" CreateAdmin__Password="a-strong_password" CreateAdmin__Email="boss@example.com" \
-  dotnet run --project BookingApi -- create-admin
-```
-
-- Credentials come from the environment (or configuration), **never from command-line arguments**, which leak into shell history and process lists.
-- The username, email and password follow the same rules as registration; the password is never printed.
-- It is idempotent: if an admin already exists it says so and exits `0`, so it is safe to run on every deploy. Exit code `1` means a real failure (invalid input, username taken, database error).
-- The command builds the app but never calls `Run()`, so no port is opened and the background job never starts.
+- [The big picture](#-the-big-picture)
+- [Try it in 2 minutes](#-try-it-in-2-minutes)
+- [What you can do with it](#-what-you-can-do-with-it)
+- [How a booking works](#-how-a-booking-works)
+- [The bug that made this project: 290 → 3](#-the-bug-that-made-this-project-290--3)
+- [Waitlist: promotion and expiration](#-waitlist-promotion-and-expiration)
+- [Notifications: outbox → RabbitMQ → worker](#-notifications-outbox--rabbitmq--worker)
+- [Authentication: short tokens, rotating cookies](#-authentication-short-tokens-rotating-cookies)
+- [The web app](#-the-web-app)
+- [API reference](#-api-reference)
+- [Design decisions](#-design-decisions)
+- [Testing](#-testing)
+- [Running it locally (without Docker)](#-running-it-locally-without-docker)
+- [Deployment and CI](#-deployment-and-ci)
+- [Known trade-offs](#-known-trade-offs)
+- [Roadmap](#-roadmap)
 
 ---
 
-## Run it with Docker
+## 🧭 The big picture
 
-The whole stack (PostgreSQL, the migrations, the API and the web app) starts with one command and needs nothing installed except Docker.
+Seven containers, one command. The browser only ever talks to **nginx**; everything behind it is private.
 
-```bash
-cp .env.example .env          # then edit the values (database password, JWT key, ...)
-docker compose up --build -d  # builds the images, starts Postgres, applies migrations, starts the API and the web app
-docker compose ps -a          # db: healthy, migrate: Exited (0), api and web: running
+```mermaid
+flowchart LR
+    user(["👤 Browser"])
+
+    subgraph compose["docker compose"]
+        direction LR
+        web["🌐 web<br/>nginx + React build<br/>:3000"]
+        api["⚙️ api<br/>ASP.NET Core<br/>:8080"]
+        db[("🐘 db<br/>PostgreSQL 17")]
+        mq[["🐇 rabbitmq<br/>fanout exchanges"]]
+        worker["📨 worker<br/>notifications"]
+        mail["📬 mailpit<br/>test inbox :8025"]
+        migrate["🧱 migrate<br/>runs once"]
+    end
+
+    user -- "pages + /api/*" --> web
+    web -- "proxy /api" --> api
+    api -- "bookings, audit,<br/>outbox rows" --> db
+    api -- "publish events<br/>(from the outbox)" --> mq
+    mq -- "deliver" --> worker
+    worker -- "notifications,<br/>inbox rows" --> db
+    worker -- "SMTP" --> mail
+    migrate -. "schema first" .-> db
 ```
 
-Then open **http://localhost:3000**. The API is also published on `:8080` for the Vite dev server and API tools.
+| Project | What it is |
+|---|---|
+| [`BookingApi`](BookingApi/) | The REST API: controllers, services, EF Core, the waitlist expiration job, the outbox |
+| [`BookingApi.Contracts`](BookingApi.Contracts/) | The events shared by the API and the worker, and the exchange names |
+| [`BookingApi.Notifications`](BookingApi.Notifications/) | The worker: consumes events, writes the in-app inbox, sends email |
+| [`BookingApi.Notifications.Data`](BookingApi.Notifications.Data/) | The notifications `DbContext` and migrations (`notifications` schema), shared by the worker and the API |
+| [`BookingApi.Tests`](BookingApi.Tests/) | Unit, service, concurrency, worker and full-pipeline integration tests |
+| [`BookingApi.LoadTests`](BookingApi.LoadTests/) | NBomber stress test, the one that found the overbooking bug |
+| [`web/`](web/) | React + TypeScript single-page app, its Dockerfile and nginx config |
 
-Create the first admin, then log in:
+---
+
+## 🚀 Try it in 2 minutes
+
+All you need is Docker.
+
+```bash
+git clone https://github.com/Adityesh/Booking-Api.git
+cd Booking-Api
+cp .env.example .env              # change the passwords and the JWT key
+docker compose up --build -d
+```
+
+Create the first admin (there is deliberately no way to sign up as one):
 
 ```bash
 docker compose run --rm \
-  -e CreateAdmin__Username=boss_01 -e CreateAdmin__Password='a-strong_password' \
+  -e CreateAdmin__Username=boss_01 \
+  -e CreateAdmin__Password='a-strong_password' \
   -e CreateAdmin__Email=boss@example.com \
   api create-admin
 ```
 
-How it fits together:
-- `db` is PostgreSQL with a named volume, so data survives restarts (`docker compose down -v` deletes it).
-- `migrate` is a one-shot container that runs an **EF Core migration bundle** and exits. The `api` only starts after it succeeded, so migrations never race between API instances.
-- `api` is a multi-stage build: the SDK image compiles and publishes, and only the published output is copied into the small ASP.NET runtime image, which runs as a non-root user.
-- `web` is also multi-stage: a Node image runs `npm ci` and the production build (type check included), and only the static files are copied into an `nginx` image. nginx serves them and proxies `/api` to the `api` service, so the browser talks to a single origin and no CORS is needed. See [Serving in production](#serving-in-production).
-- No secret is baked into an image. Configuration arrives as environment variables from `.env`, which is git-ignored.
+Then open:
 
----
-
-## The web app
-
-A React single-page app in [`web/`](web/) that covers every endpoint:
-
-- **Users:** register and sign in, browse resources, book a time slot (a full slot puts you on the waitlist instead), see upcoming and past bookings, cancel (the 2-hour rule is explained in the UI), and withdraw from the waitlist.
-- **Admins:** manage resources (create, edit, deactivate), see and cancel every booking without the 2-hour limit, read the audit log, and view the three reports.
-- Light, dark and system themes.
-
-### Develop it
-
-Prerequisites: Node 24 and a running API.
-
-```bash
-docker compose up -d db migrate api   # the API on :8080 (or run it with `dotnet run`, see below)
-cd web
-npm ci
-npm run dev                           # http://localhost:5173
-```
-
-The Vite dev server proxies `/api` to `http://localhost:8080`. To use an API started with `dotnet run` instead, set `API_PROXY_TARGET`. The compose API is the simpler default: the `http` profile on `:5013` answers with a redirect to HTTPS, which is a different origin.
-
-| Script | What it does |
+| URL | What's there |
 |---|---|
-| `npm run dev` | Dev server with hot reload |
-| `npm run build` | Type check (`tsc -b`) and production build into `dist/` |
-| `npm run lint` | oxlint |
-| `npm run typecheck` | Type check only |
-| `npm test` | Vitest, once (`npm run test:watch` to keep it running) |
-| `npm run api:sync` | Download the OpenAPI document and regenerate `src/api/schema.d.ts` |
+| **http://localhost:3000** | 🌐 The web app: register a normal user, sign in as the admin in another browser |
+| http://localhost:8025 | 📬 Mailpit: every email the system sends |
+| http://localhost:15672 | 🐇 RabbitMQ management UI (credentials from `.env`) |
+| http://localhost:8080 | ⚙️ The API directly, for tools like curl |
 
-**When the API contract changes,** run `npm run api:sync`. The document is only served in Development, so it reads from `dotnet run --project BookingApi` on `:5013` (override with `OPENAPI_URL`). Both `openapi.json` and the generated types are committed, so the build never needs a running API.
+> 💡 **See the whole pipeline in action:** book a slot as a user, then cancel it as the admin. Within 30 seconds the
+> user's 🔔 bell shows **1**, and the email is waiting in Mailpit.
 
-### How it is built
+<details>
+<summary><b>What happens on <code>docker compose up</code></b> (startup order)</summary>
 
-- **The API contract is the single source of truth.** Request and response types are generated from the OpenAPI document, never written by hand, so a backend change that breaks the UI fails the type check. A backend test (`OpenApiContractTests`) keeps that document precise: every success response must declare one JSON content type.
-- **The token lives in memory, not in `localStorage`,** where any injected script could read it. The cost is that a page reload signs you out; the planned fix is a refresh token in an `httpOnly` cookie. Auth is behind one provider, so that change stays local.
-- **One API client handles every error shape:** plain-text `401`/`409`, `ProblemDetails` `400` with field errors (shown next to the matching input), and the `201` vs `202` (waitlisted) outcomes of creating a booking. Components never parse response bodies. A `401` on an authenticated request ends the session and sends you back to the page you were on after signing in again.
-- **Server state is TanStack Query.** Query keys are defined in one file and are hierarchical, so a cancel refreshes the booking's page and every list it appears in with a single invalidation.
-- **Filters and paging live in the URL** (`/admin/bookings?userId=7&page=2`), so a filtered view is a link you can share and the back button works.
-- **Time:** the API is UTC with half-open windows. The UI shows local time and always sends UTC `Z` timestamps. "To 16 Oct" in a filter means "through the end of the 16th", so it is sent as local midnight of the 17th. Reports group by UTC day, so their date pickers are UTC days and say so.
-- **The UI mirrors the API's rules but never replaces them.** Filter forms check the same combinations as the validators (date order, ids), registration checks that the passwords match, and the cancel button knows the 2-hour rule, but the API's answer is always what is shown.
+```mermaid
+flowchart TD
+    db[("db<br/>healthcheck: pg_isready")]
+    mq[["rabbitmq<br/>healthcheck: ping"]]
+    migrate["migrate<br/>EF Core bundles: app schema,<br/>then notifications schema"]
+    api["api"]
+    worker["worker"]
+    web["web (nginx)"]
+    mail["mailpit"]
 
-### Serving in production
+    db -- "healthy" --> migrate
+    migrate -- "exited 0" --> api
+    migrate -- "exited 0" --> worker
+    mq -- "healthy" --> api
+    mq -- "healthy" --> worker
+    api --> web
+    mail -. "SMTP target" .-> worker
+```
 
-`web/Dockerfile` builds the app and copies only `dist/` into `nginx:1.30-alpine`. [`web/nginx.conf`](web/nginx.conf):
+- **`migrate`** is a one-shot container that runs two EF Core **migration bundles** and exits. Nothing that needs the
+  schema starts until it exits with `0`, so migrations never race between instances.
+- Every image is **multi-stage**: the SDK/Node image builds, and only the output is copied into a small runtime image
+  that runs as a **non-root** user.
+- **No secret is baked into an image.** Everything arrives as environment variables from `.env` (git-ignored;
+  [`.env.example`](.env.example) shows the shape).
+- `docker compose down -v` wipes the database and broker volumes for a clean start.
 
-- **SPA fallback:** `try_files $uri $uri/ /index.html`, so a reload on `/bookings/42` (a client-side route, not a file) still loads the app.
-- **Missing assets return `404`,** not `index.html`, so a stale script URL fails clearly instead of being run as HTML.
-- **Caching:** files in `/assets/` have content-hashed names and are cached for a year (`immutable`); `index.html` is `no-cache`, so a new deploy is picked up on the next load.
-- **gzip** for JS, CSS, JSON and SVG.
-- **`/api/` is proxied to `http://api:8080`** with the usual forwarding headers. There is no trailing slash on `proxy_pass`, which keeps the `/api` prefix in the forwarded path.
+</details>
 
 ---
 
-## API overview
+## 🎯 What you can do with it
 
-All endpoints except register and login require a JWT (`Authorization: Bearer <token>`).
+**As a user** 👤
+- Browse resources and book a time slot
+- Land on the **waitlist** if it's full, and get **booked automatically** if a place frees up
+- See upcoming and past bookings; cancel up to **2 hours** before the start
+- Withdraw from the waitlist
+- Get notified 🔔 in the app and 📧 by email when an admin cancels your booking, your waitlist request is promoted,
+  or it expires
 
-| Method | Route | Who | Purpose |
-|---|---|---|---|
-| POST | `/api/auth/register` | anyone | Create a `User` account |
-| POST | `/api/auth/login` | anyone | Get a JWT |
-| GET | `/api/resource` | any user | List active resources |
-| GET | `/api/resource/all` | admin | List every resource, including inactive |
-| POST / PUT / DELETE | `/api/resource` … | admin | Create, update, soft-delete a resource |
-| POST | `/api/booking` | any user | Create a booking (or join the waitlist if full, `202`) |
-| GET | `/api/booking/me` | any user | My bookings, paged; filter by status and `when` (`Upcoming` / `Past`) |
-| GET | `/api/booking` | admin | Every booking, paged; filter by user, resource, status and start time |
-| GET | `/api/booking/{id}` | owner or admin | Read a booking |
-| POST | `/api/booking/{id}/cancel` | owner or admin | Cancel (idempotent, 2-hour rule for users) |
-| GET | `/api/waitlist/me` | any user | My waitlist entries |
-| POST | `/api/waitlist/{id}/withdraw` | owner | Leave the waitlist (idempotent) |
-| GET | `/api/auditlog` | admin | Paged, filterable audit trail |
-| GET | `/api/reports/most-booked-resources` | admin | Top resources by bookings and hours |
-| GET | `/api/reports/average-booking-duration` | admin | Average duration over a window |
-| GET | `/api/reports/bookings-per-day` | admin | Per-day counts, zero-filled |
+**As an admin** 🛡️
+- Create, edit and deactivate resources (soft delete: history is never lost)
+- See and cancel **any** booking, with no 2-hour limit
+- Read the **audit log**: every state change, who did it, and when
+- Reports: **most-booked resources**, **average booking duration**, **bookings per day**
 
-Report parameters: `from`, `to` (ISO 8601 with offset, half-open window on the booking's start time, at most 366 days) and, for the first report, `top` (1–50, default 10). Remember to URL-encode a `+` offset as `%2B`.
+> Resources are one entity with a `Capacity`. A meeting room with 10 seats and a projector with 1 unit are the same
+> thing to the booking logic; `Type` (Room / Equipment) is only a label.
 
 ---
 
-## Architecture
+## 📥 How a booking works
 
-```
-HTTP request
-   │
-   ▼
-Controller ── validates input (FluentValidation), reads the user id from the JWT claims,
-   │          maps a result enum to an HTTP status
-   ▼
-Service ───── business rules, transactions, row locks, audit entries
-   │
-   ▼
-AppDbContext (EF Core) ──► PostgreSQL
+Every booking request goes through the same path, and the decision happens **while holding a lock** on the resource row.
 
-Background: WaitlistExpirationService (every 20 min) ──► the same services/DbContext
-```
-
-```
-BookingApi/
-├── Controllers/
-├── Data/            entities + AppDbContext
-├── Dto/             request/response records, plus Validators/
-├── Service/         interface + implementation per feature
-├── Extensions/      DI registration grouped with C# 14 extension blocks
-BookingApi.Tests/    unit, service, concurrency and integration tests
-BookingApi.LoadTests/ NBomber stress test (run manually against a live instance)
-web/                 React app, its Dockerfile and nginx.conf
+```mermaid
+flowchart TD
+    req(["POST /api/booking"]) --> validate{"Valid input?<br/>(FluentValidation)"}
+    validate -- no --> r400["400 ProblemDetails<br/>with field errors"]
+    validate -- yes --> tx["BEGIN transaction"]
+    tx --> lock["🔒 SELECT … FROM resources<br/>WHERE id = ? FOR UPDATE"]
+    lock --> exists{"Resource exists<br/>and is active?"}
+    exists -- no --> r404["404"]
+    exists -- yes --> count["Count confirmed bookings<br/>that overlap the window"]
+    count --> room{"count < capacity?"}
+    room -- yes --> book["Insert booking<br/>+ audit entry"] --> c201["COMMIT → 201 Created"]
+    room -- no --> already{"Already waiting<br/>for this slot?"}
+    already -- yes --> r409["409 Conflict"]
+    already -- no --> wl["Insert waitlist entry<br/>+ audit entry"] --> c202["COMMIT → 202 Accepted<br/>(you're on the waitlist)"]
 ```
 
-**Conventions worth knowing**
+**The overlap rule**, derived rather than memorised. Two ranges `[S1,E1)` and `[S2,E2)` *don't* overlap when one ends
+before the other starts, so they **do** overlap when:
 
-- Expected outcomes are **result enums**, not exceptions (`BookingCreationResult`, `BookingCancellationResult`, `AdminCreationResult`, …). "The resource is full" is a normal answer, not an error.
-- The user id **always** comes from the JWT claims. No endpoint trusts an id or role sent in a request body.
-- `CancellationToken` is threaded through every async call.
+```
+S1 < E2  AND  S2 < E1
+```
+
+The strict `<` is on purpose: a booking ending at 10:00 and another starting at 10:00 don't conflict. Capacity is
+recomputed on every request instead of kept as a counter, so it can never drift, and a finished booking simply never
+overlaps a future window.
 
 ---
 
-## The concurrency bug: 290 → 3
+## 💥 The bug that made this project: 290 → 3
 
-The first version of booking creation did three separate steps: count the overlapping bookings, compare the count with the capacity, then insert. Each step is correct on its own, but together they are not atomic. Two requests can both count "2 of 3 used", both decide there is room, and both insert.
+The first version did three correct steps: **count** overlapping bookings, **compare** with capacity, **insert**.
+Every functional test passed. Then I pointed a load test at it.
 
-It passed every functional test. It only showed up under load:
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Request A
+    participant B as Request B
+    participant DB as PostgreSQL
+    Note over A,DB: Capacity 3, two seats taken
+    A->>DB: COUNT overlapping bookings
+    B->>DB: COUNT overlapping bookings
+    DB-->>A: 2 (room left)
+    DB-->>B: 2 (room left)
+    A->>DB: INSERT booking
+    B->>DB: INSERT booking
+    Note over A,DB: 4 bookings for 3 seats 💥
+```
 
-| | Confirmed bookings (capacity = 3, ~800 concurrent requests, same time window) |
-|---|---|
-| **Before the fix** | **290**, plus 91 requests failing with Postgres `53300 too many clients already` |
-| **After the fix** | **exactly 3**, 797 rejected with `409`, verified both in the NBomber report and with `SELECT COUNT(*)` on the database |
+With **~800 concurrent requests** for one resource with **capacity 3**:
 
-**The fix** is to lock the contested resource row for the duration of the check-and-insert:
+| | ✅ Created (capacity 3) | Everything else |
+|---|---:|---|
+| **Before** | **290** 💥 | the rest rejected, plus 91 failed with Postgres `53300 too many clients already` |
+| **After** | **3** ✅ | 797 rejected with `409`, no errors |
+
+The "after" numbers were checked twice: in the NBomber report **and** with `SELECT COUNT(*)` on the database.
+
+**The fix:** lock the contested resource row for the whole check-and-insert.
 
 ```csharp
 await using var transaction = await context.Database.BeginTransactionAsync(token);
@@ -273,135 +259,522 @@ var resource = await context.Resources
     .FromSqlInterpolated($"SELECT * FROM resources WHERE id = {dto.ResourceId} FOR UPDATE")
     .FirstOrDefaultAsync(token);
 
-// ... existence, active, overlap-count and capacity checks ...
+// ... exists, active, overlap count, capacity ...
 
 context.Bookings.Add(booking);
 await context.SaveChangesAsync(token);
 await transaction.CommitAsync(token);
 ```
 
-A second request for the same resource waits at the `SELECT … FOR UPDATE` until the first commits or rolls back. Requests for different resources never block each other, because the lock is on one row.
-
-**Why `FOR UPDATE` and not `Serializable` isolation?** Serializable lets everything run in parallel and aborts a loser at commit (error `40001`), so the application owns a correct retry loop. Pessimistic locking is simpler and gives a deterministic answer on the first attempt. The cost is some throughput when many people fight over one hot resource, which is a reasonable price for a capacity-limited resource.
-
-The 53300 errors disappeared as a side effect: serializing access to the row stopped hundreds of requests from holding connections at once.
-
-The same lock protects cancellation (where waitlist promotion happens) and waitlist withdrawal. Cancellation takes the lock **before** it reads the booking's status. A second race lived there: two simultaneous cancels of the same booking both saw `Confirmed`, both reported success and both wrote an audit entry. Locking first makes the loser see `Cancelled` and return an idempotent no-op. Concurrency tests assert that the audit counts match the bookings.
-
----
-
-## Key design decisions
-
-**Overlap logic.** Two ranges `[S1,E1)` and `[S2,E2)` do *not* overlap when `E1 <= S2` or `E2 <= S1`. Negated, they overlap when `S1 < E2 AND S2 < E1`. The strict `<` is deliberate: back-to-back bookings (one ends exactly when the next starts) are not a conflict. Capacity is recomputed on every request and is not stored as a running counter, so it cannot drift. A finished booking never overlaps a future window, so no "is it over" logic is needed.
-
-**Soft delete and `Restrict` foreign keys.** Users and resources have an `IsActive` flag, and "delete" flips it. All five foreign keys use `DeleteBehavior.Restrict`. Cascading would let someone erase their own audit trail by getting their account removed, so history must outlive the actor who created it.
-
-**404, not 403, for "exists but not yours".** Responses never distinguish "doesn't exist" from "you can't see it", so ids can't be probed.
-
-**Idempotent state changes.** Cancelling an already-cancelled booking, or withdrawing an already-withdrawn waitlist entry, succeeds with no further effect. A client retrying after a network failure always ends in the same state.
-
-**Audit logging is synchronous and in the same transaction.** `CreateLog` adds the entry to the context without saving, so the action and its audit entry commit together or not at all. A message queue was considered and rejected for audit because it would break that atomicity; the correct asynchronous version would be a transactional outbox. Rules:
-- `UserId` null means a system action (e.g. expiration).
-- The *acting* user is logged. If an admin cancels someone's booking, the admin is recorded.
-- A waitlist promotion writes three entries: the cancellation, the promotion and the new booking.
-- Rejections log nothing.
-
-**Waitlist promotion happens inside the cancel transaction**, under the same resource lock, in a loop (one cancellation can free room for several waiting entries).
-
-**Expiration sweep.** A background service runs every 20 minutes and expires waiting entries whose start time has passed, using a single `UPDATE … RETURNING id` statement, then writes one audit entry per expired row. `now` is a parameter so tests control time.
-
-**Reports.** All three share one definition of "in the window": confirmed bookings with `StartTime >= from AND StartTime < to`, in UTC. The per-day report fills the days with no bookings in C#, because the database only returns days that have rows. An empty window returns `{ bookingCount: 0, averageMinutes: null }`, not an error and not a fake zero.
-
-**Enums are stored as text** (`'Confirmed'`, not `1`) so the data is readable and robust to reordering. The trade-off is that renaming an enum member later needs a data migration.
-
-**Authentication hardening.**
-- Registration never accepts a role (an earlier version did, which allowed self-registering as admin; fixed and covered by a test).
-- Duplicate usernames are enforced by a **unique index**; the `AnyAsync` pre-check is only a fast path. A unique-violation is caught and returned as `409`, which closes the check-then-insert race.
-- Password rules include a 72-character maximum, because BCrypt ignores everything beyond 72 bytes.
-
-**Indexing.** Reports are range queries over confirmed bookings, so `ix_bookings_start_time_confirmed` is a *partial, covering* index: key `start_time`, `WHERE status = 'Confirmed'`, `INCLUDE (resource_id, end_time)`. It is defined and migrated, but not yet benchmarked with `EXPLAIN (ANALYZE, BUFFERS)`, so no speed-up is claimed here.
-
----
-
-## Testing
-
-```bash
-docker info          # tests need a running Docker daemon
-dotnet test
-dotnet test --filter "FullyQualifiedName~Integration"   # only the full-pipeline tests
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Request A
+    participant B as Request B
+    participant DB as PostgreSQL
+    A->>DB: SELECT resource FOR UPDATE 🔒
+    B->>DB: SELECT resource FOR UPDATE
+    Note right of B: ⏳ waits for A's lock
+    A->>DB: COUNT → 2, INSERT, COMMIT 🔓
+    DB-->>B: lock granted
+    B->>DB: COUNT → 3 (full)
+    Note over B,DB: → waitlist, never overbooked ✅
 ```
 
-The suite deliberately runs against **a real PostgreSQL container** (Testcontainers), not EF Core's InMemory provider. InMemory has no transactions and no row locking, so it could never have caught the bug above.
+- 🔒 **Per row:** requests for *different* resources never wait for each other.
+- 🎯 **Why not `Serializable` isolation?** It aborts a loser at commit (`40001`) and makes the app own a correct retry
+  loop. A row lock gives a deterministic answer on the first try. The price is throughput on one very hot resource,
+  which is the right price for a capacity-limited thing.
+- 🎁 **Bonus:** the `53300` connection errors vanished too. Waiting on one lock stopped hundreds of requests from all
+  holding connections at once.
 
-| Layer | What it proves |
+**The same rule everywhere: lock the resource row first, then decide.** Cancellation had its own race: two
+simultaneous cancels both saw `Confirmed`, both "succeeded", and both wrote an audit entry. Taking the lock before
+reading the status fixed it, and concurrency tests now assert that audit counts match.
+
+---
+
+## ⏳ Waitlist: promotion and expiration
+
+```mermaid
+stateDiagram-v2
+    [*] --> Waiting: resource full (202)
+    Waiting --> Promoted: a booking is cancelled<br/>and this request now fits
+    Waiting --> Withdrawn: the user withdraws
+    Waiting --> Expired: start time passes<br/>(background sweep)
+    Promoted --> [*]
+    Withdrawn --> [*]
+    Expired --> [*]
+```
+
+**Promotion happens inside the cancellation**: same transaction, same lock. The cancelled seat can't be grabbed by
+someone else in between.
+
+```mermaid
+flowchart LR
+    cancel(["Cancel booking"]) --> lock["🔒 Lock resource"]
+    lock --> mark["Booking → Cancelled<br/>+ audit"]
+    mark --> loop{"Oldest waiting entry<br/>that now fits?"}
+    loop -- yes --> promote["Create booking<br/>entry → Promoted<br/>+ audit + 📨 event"]
+    promote --> loop
+    loop -- no --> commit["COMMIT 🔓"]
+```
+
+- It's a **loop**: one cancellation can free room for several waiting entries.
+- **Expiration**: a background service runs every 20 minutes and expires stale entries with a single
+  `UPDATE … RETURNING id`, then writes one audit entry and one event per row. `now` is a parameter, so tests control
+  time.
+- **Idempotent**: withdrawing twice, or cancelling twice, succeeds with no further effect. A client retrying after a
+  network blip always ends in the same state.
+
+---
+
+## 📨 Notifications: outbox → RabbitMQ → worker
+
+Three events notify a user, **only when someone (or something) else acted**:
+
+| Event | Trigger | Example message |
+|---|---|---|
+| `BookingCancelledByAdmin` | an admin cancels *your* booking | "Your booking of Room A on 1 Dec 2026, 10:00–11:00 UTC was cancelled by an administrator." |
+| `WaitlistEntryPromoted` | a place freed up and you were booked | "A place became free on Room A: your waitlist request for … is now confirmed as booking #42." |
+| `WaitlistEntryExpired` | the start time passed while you waited | "Your waitlist request for Room A on … expired: no place became free before it started." |
+
+Cancelling your own booking sends nothing: you already know.
+
+### The whole pipeline
+
+```mermaid
+flowchart LR
+    subgraph API["⚙️ API: one database transaction"]
+        direction TB
+        change["Booking change<br/>+ audit entry"]
+        outbox[("wolverine.outgoing<br/>(outbox)")]
+        change --- outbox
+    end
+
+    subgraph Broker["🐇 RabbitMQ"]
+        direction TB
+        ex1{{"exchange<br/>booking-cancelled-by-admin"}}
+        ex2{{"exchange<br/>waitlist-entry-promoted"}}
+        ex3{{"exchange<br/>waitlist-entry-expired"}}
+        q["queues<br/>notifications.&lt;exchange&gt;"]
+        ex1 & ex2 & ex3 --> q
+    end
+
+    subgraph Worker["📨 Worker"]
+        direction TB
+        inbox[("durable inbox<br/>wolverine_notifications")]
+        h1["Event handler<br/>INSERT notification<br/>ON CONFLICT DO NOTHING"]
+        local[["local durable queue<br/>notification-emails"]]
+        h2["Email handler<br/>skip if already sent →<br/>send → set email_sent_at"]
+        inbox --> h1 -- "new row only" --> local --> h2
+    end
+
+    outbox -- "relay after commit" --> ex1
+    q --> inbox
+    h1 -- "🔔 row" --> nt[("notifications.notifications")]
+    h2 -- "SMTP" --> mp["📬 Mailpit"]
+    nt -- "GET /api/notification/me<br/>polled by the bell" --> ui["🌐 Web app"]
+```
+
+### Why an outbox? The dual-write problem
+
+Writing to the database **and** publishing to a broker are two separate systems. Whatever order you pick, a crash in
+between leaves them disagreeing:
+
+| Order | Crash in between means… |
 |---|---|
-| Controller unit tests (Moq) | Branching logic: validation failure returns 400 and never calls the service; result enums map to the right status |
-| Service tests (real Postgres) | Overlap and capacity rules, cancellation window, waitlist promotion and expiration, audit entries, reports, first-admin bootstrap |
-| Concurrency tests | Racing tasks against one resource: exactly *capacity* bookings succeed and the audit counts match |
-| Integration tests (`WebApplicationFactory`) | The real pipeline: anonymous gets `401` on every protected route, normal users get `403` on admin routes, ownership `404`s, privilege-escalation attempts, tampered, wrong-key and expired tokens, and booking → audit end to end |
+| Commit DB, then publish | Booking cancelled, **user never told** |
+| Publish, then commit DB | User told about a cancellation that **never happened** (rolled back) |
+| **Outbox** ✅ | The event is a **row in the same transaction**. Both happen or neither does. A relay publishes it afterwards and retries until RabbitMQ accepts it. |
 
-A unit test cannot prove that `[Authorize(Roles = "Admin")]` actually blocks a caller; only the integration tests with real tokens can, which is why both layers exist.
+### Delivery is at-least-once, so every consumer is idempotent
 
-**Techniques worth noting**
-- One container is shared by the whole run, with isolation by data: unique users and resources per test, and far-past "eras" (e.g. calendar year 1001 for one test, 1002 for the next) so tests that sweep or aggregate a whole table only ever see their own rows.
-- Racing tasks start together through a `TaskCompletionSource` gate, and each builds its own `DbContext`.
-- The first-admin tests create a fresh empty database per test, because "no admin exists" is a global condition.
-- Integration tests assert a *control* first (the owner succeeds), so a later `404` or `401` can only mean what the test claims.
-
-**Web app tests** (`cd web && npm test`) use Vitest, React Testing Library and MSW, and run in a few seconds without Docker:
-- The URL filter helpers: defaults, fallbacks for hand-edited URLs, round trips, and the local-midnight `To` bound (checked in local time, so the tests pass in any time zone).
-- The cancel button: the 2-hour rule for users, the admin bypass, the request it sends, and which cached queries it refreshes.
-
-Requests go through the real API client and are answered by MSW. MSW is started when the setup file loads, before any test imports the client, because `openapi-fetch` keeps the `fetch` function it was created with.
-
-**Load test.** `BookingApi.LoadTests` is an NBomber console project that fires concurrent booking requests at a live instance. It is how the overbooking bug was found:
-
-```bash
-dotnet run --project BookingApi            # in one terminal
-dotnet run --project BookingApi.LoadTests  # in another
+```mermaid
+sequenceDiagram
+    autonumber
+    participant MQ as RabbitMQ
+    participant W as Worker
+    participant DB as PostgreSQL
+    participant SMTP as Mailpit
+    MQ->>W: BookingCancelledByAdmin (message id 7f3…)
+    W->>DB: store in durable inbox, then ack
+    W->>DB: INSERT … ON CONFLICT (message_id) DO NOTHING RETURNING id
+    alt new message
+        DB-->>W: id 42
+        W->>W: enqueue SendNotificationEmail(42)
+        W->>DB: load notification 42 (email_sent_at is null?)
+        W->>SMTP: send email
+        W->>DB: email_sent_at = now
+    else duplicate delivery
+        DB-->>W: no row
+        Note over W: nothing to do ✅
+    end
 ```
 
----
+- **In-app inbox**: the unique `message_id` (the envelope id) makes a redelivery a no-op. It's done in SQL, not with a
+  try/catch, because Wolverine saves changes *after* the handler returns.
+- **Email**: the email handler is retried on its own (1 s, 5 s, 30 s) on network/SMTP errors, then **dead-lettered**.
+  A failed SMTP server never blocks or duplicates the in-app notification.
+- **Dead letters** live in `wolverine_notifications.wolverine_dead_letters` and are replayed with
+  `UPDATE … SET replayable = true`; Wolverine picks them up within seconds. (The RabbitMQ UI can't do this: the
+  durable inbox already acked the message once it was safely in Postgres.)
+- **Where do email addresses come from?** Not from the event. A Postgres **view** (`notifications.user_contacts`)
+  reads the current address from `users`, so no personal data travels through the broker and an address change
+  applies immediately.
 
-## Security notes
-
-- Passwords hashed with BCrypt; the user id is read from validated JWT claims only.
-- Secrets live in user-secrets / environment variables, not in source control.
-- Inactive users cannot log in.
-- All SQL is parameterized (`FromSqlInterpolated`, not string concatenation).
-- The first-admin command takes credentials from the environment only.
-
----
-
-## Known trade-offs
-
-These are known and deliberate, and are listed so they are visible rather than discovered:
-
-- **Usernames are case-sensitive** (`Alice` and `alice` can coexist), matching the case-sensitive unique index.
-- **Login timing can reveal whether a username exists**, because BCrypt only runs for real users.
-- **`401` and `409` responses are plain strings**; only validation failures use `ProblemDetails`.
-- **Audit writes are synchronous**, so they add a little latency to each action in exchange for atomicity.
-- **`FOR UPDATE` serializes writers on one hot resource.** That is the point, but throughput on a single very popular resource is bounded.
-- **Expiration vs withdraw has a boundary race** at the exact start time of an entry; the outcome is still consistent, but which of the two wins is not defined.
-- **First-admin creation has a narrow race** if two runs with *different* usernames execute at the same instant (there is no row to lock). A `pg_advisory_xact_lock` would close it; it was judged not worth the complexity for a one-off operator command.
-- **Admins cannot withdraw someone else's waitlist entry yet.**
-- **A report window is on the booking's start time only**: a booking that starts inside the window and ends after it counts in full.
-- **Reloading the web app signs you out,** because the token is kept in memory only (see [How it is built](#how-it-is-built)).
-- **Deactivating a resource cannot be undone yet**: there is no reactivate endpoint.
-- **Reports group by UTC day**, not by the viewer's time zone.
-- **Right after `docker compose up`,** the first `/api` calls can return `502` for a moment: nginx waits for the API container to start, not for it to be ready, because the API has no health check yet.
+> 🧭 **Why audit logging *doesn't* use the queue:** an audit entry must commit with the action or not at all, so it is
+> written synchronously in the same transaction. Notifications can be a few seconds late; audit can't be missing.
 
 ---
 
-## Project status and roadmap
+## 🔐 Authentication: short tokens, rotating cookies
 
-**Done and tested:** authentication and authorization, resources, bookings with proven concurrency safety, booking lists for users and admins, waitlist with promotion and expiration, audit logging with a read endpoint, admin reports, first-admin bootstrap, a React web app covering every endpoint, Docker and Compose setup (EF migration bundle, nginx for the web app), and a GitHub Actions pipeline that runs the full Testcontainers suite and, in parallel, the web app's lint, type check, tests and build, then builds the API, migration and web images.
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Browser (React)
+    participant A as API
+    participant DB as PostgreSQL
+    B->>A: POST /api/auth/login
+    A->>DB: store SHA-256 hash of refresh token
+    A-->>B: access JWT (15 min) in JSON<br/>+ refresh token in HttpOnly cookie
+    Note over B: JWT kept in memory only
+    B->>A: GET /api/booking/me (Bearer JWT)
+    A-->>B: 401 (expired)
+    B->>A: POST /api/auth/refresh (cookie)
+    A->>DB: atomically revoke old token, issue new one
+    A-->>B: new JWT + new cookie
+    B->>A: retry GET /api/booking/me ✅
+```
 
-**Next:**
-- A health endpoint on the API, so `web` can wait until the API is ready
-- Sign the user out when the token expires, not only on the next failed request
-- Deploy to a host (production secrets, a deploy step after CI, an image registry)
-- Benchmark the reporting index with `EXPLAIN (ANALYZE, BUFFERS)`
-- A compose-based smoke test in CI
+- 🍪 **Refresh cookie:** `HttpOnly`, `Secure`, `SameSite=Strict`, scoped to `/api/Auth`. JavaScript can't read it, and
+  it never appears in a JSON body.
+- 🔁 **Rotation with reuse detection:** every refresh replaces the token. Presenting an already-rotated token revokes
+  its whole family (except within a ~10 s grace window, so two tabs refreshing together aren't punished).
+- ⏱️ **Lifetimes:** access 15 min · refresh 14 days, sliding · absolute cap 30 days from login.
+- 🧵 **One refresh at a time:** the web app de-duplicates refreshes in one tab *and* across tabs (Web Locks), and
+  reloading the page restores the session from the cookie.
+- 👮 **Roles + ownership together:** `Admin` vs `User` via `[Authorize(Roles = …)]`, plus per-object checks in the
+  services. The user id always comes from the JWT, **never** from a request body.
+- 🚪 **No way to become admin from outside.** Registration has no role field (an early version did, which allowed
+  self-registering as admin; that's now covered by a test). The first admin comes from the `create-admin` command,
+  which reads credentials from the environment, never from CLI arguments (they'd end up in shell history).
 
-**Possible extensions:** refresh-token rotation (which also fixes sign-out on reload), real-time updates over SignalR, notifications through a transactional outbox and RabbitMQ, and Redis caching with rate limiting.
+---
+
+## 🌐 The web app
+
+React 19 + TypeScript + Vite in [`web/`](web/), covering every endpoint, with light, dark and system themes.
+
+```mermaid
+flowchart LR
+    page["Page / component"] --> tq["TanStack Query<br/>(cache, keys, invalidation)"]
+    tq --> client["openapi-fetch client<br/>types generated from<br/>the API's OpenAPI doc"]
+    client --> mw["Middleware<br/>• attach JWT<br/>• 401 → refresh → retry<br/>• errors → typed ApiError"]
+    mw --> proxy["/api → Vite proxy (dev)<br/>/api → nginx (prod)"]
+```
+
+- 📜 **The API contract is the source of truth.** Types are generated from the OpenAPI document (`npm run api:sync`),
+  never hand-written. A backend change that breaks the UI fails `tsc`.
+- 🧯 **One place handles every error shape:** plain-text `401`/`409`, `ProblemDetails` `400` with field errors shown
+  under the right input, and the `201` booked vs `202` waitlisted outcomes. Components never parse response bodies.
+- 🔑 **Hierarchical query keys** in one file: one cancel refreshes the booking page *and* every list it appears in.
+- 🔗 **Filters and paging live in the URL** (`/admin/bookings?userId=7&page=2`): shareable, and the back button works.
+- 🔔 **Notification bell:** unread badge polled every 30 s (paused in background tabs), a dropdown that loads only
+  when opened, mark one / mark all as read, and a full `/notifications` page. When the count goes **up**, bookings
+  and waitlist are refetched too, because a notification means they changed.
+- 🕐 **Time:** the API speaks UTC with half-open windows; the UI shows local time and always sends `Z` timestamps.
+
+<details>
+<summary><b>Develop the web app</b></summary>
+
+```bash
+docker compose up -d db migrate api rabbitmq   # or run the API with dotnet run
+cd web
+npm ci
+npm run dev                                    # http://localhost:5173, proxies /api to :8080
+```
+
+Set `API_PROXY_TARGET=http://localhost:5013` in `web/.env` to use an API started with `dotnet run` instead.
+
+| Script | What it does |
+|---|---|
+| `npm run dev` | Dev server with hot reload |
+| `npm run build` | Type check and production build into `dist/` |
+| `npm run lint` / `typecheck` | oxlint / `tsc -b` |
+| `npm test` | Vitest + React Testing Library + MSW |
+| `npm run api:sync` | Fetch the OpenAPI document from the API on `:5013` (Development) and regenerate the types |
+
+**Production serving** ([`web/nginx.conf`](web/nginx.conf)): SPA fallback to `index.html`, real `404`s for missing
+assets, a one-year `immutable` cache for hashed `/assets/`, `no-cache` for `index.html`, gzip, and `/api/` proxied to
+the API. Same origin, so no CORS.
+
+</details>
+
+---
+
+## 📖 API reference
+
+Interactive docs at **`/scalar/v1`** when the API runs in Development. Everything except register / login / refresh /
+logout needs `Authorization: Bearer <token>`.
+
+<details open>
+<summary><b>Endpoints</b></summary>
+
+| Method | Route | Who | What |
+|---|---|---|---|
+| POST | `/api/auth/register` | anyone | Create a `User` account (username, email, password) |
+| POST | `/api/auth/login` | anyone | JWT + refresh cookie |
+| POST | `/api/auth/refresh` | cookie | Rotate the refresh token, new JWT |
+| POST | `/api/auth/logout` | cookie | Revoke this device's refresh token |
+| GET | `/api/resource` | user | Active resources |
+| GET | `/api/resource/all` | admin | All resources, including inactive |
+| GET | `/api/resource/{id}` | user | One resource (inactive → 404 for users) |
+| POST / PUT / DELETE | `/api/resource[/{id}]` | admin | Create, update, soft-delete |
+| POST | `/api/booking` | user | Book: `201` booked, `202` waitlisted |
+| GET | `/api/booking/me` | user | My bookings, paged, filter by status and upcoming / past |
+| GET | `/api/booking` | admin | All bookings, paged and filterable |
+| GET | `/api/booking/{id}` | owner / admin | One booking |
+| POST | `/api/booking/{id}/cancel` | owner / admin | Cancel (idempotent; 2-hour rule for users) |
+| GET | `/api/waitlist/me` | user | My waitlist entries |
+| POST | `/api/waitlist/{id}/withdraw` | owner | Leave the waitlist (idempotent) |
+| GET | `/api/notification/me` | user | My notifications, paged, `unreadOnly` filter |
+| GET | `/api/notification/me/unread-count` | user | `{ "count": n }` for the bell |
+| POST | `/api/notification/{id}/read` | owner | Mark one as read (idempotent) |
+| POST | `/api/notification/read-all` | user | Mark all as read |
+| GET | `/api/auditlog` | admin | Audit trail: filter by action, user, date range, system-only |
+| GET | `/api/reports/most-booked-resources` | admin | Top resources by bookings and hours (`top` 1–50) |
+| GET | `/api/reports/average-booking-duration` | admin | Average duration in a window |
+| GET | `/api/reports/bookings-per-day` | admin | Per-day counts, zero-filled |
+
+</details>
+
+Reports take `from` / `to` (ISO 8601 with offset; half-open on the booking's start time; at most 366 days). URL-encode
+a `+` offset as `%2B`.
+
+---
+
+## 🧠 Design decisions
+
+<details>
+<summary><b>Expected outcomes are result enums, not exceptions</b></summary>
+
+"The resource is full" is a normal answer in a booking system, not an exceptional one. Services return
+`(BookingCreationResult, Dto?)` and controllers map the enum to a status. Exceptions are kept for genuinely unexpected
+failures.
+</details>
+
+<details>
+<summary><b>404, not 403, for "exists but not yours"</b></summary>
+
+A response never reveals whether an id exists if you're not allowed to see it, so ids can't be probed. Applied to
+bookings, waitlist entries, notifications and inactive resources.
+</details>
+
+<details>
+<summary><b>Soft delete + <code>Restrict</code> foreign keys</b></summary>
+
+Users and resources have `IsActive`; "delete" flips it. All foreign keys use `Restrict`, not `Cascade`: cascading a
+user delete would let someone erase their own audit trail. History has to outlive the people who made it.
+</details>
+
+<details>
+<summary><b>Audit log: synchronous, same transaction, acting user</b></summary>
+
+`CreateLog` adds the entry without saving, so the action and its audit row commit together. The **acting** user is
+recorded (an admin cancelling your booking is logged as the admin). `UserId = null` means a system action (expiry).
+A promotion writes three entries: the cancellation, the promotion and the new booking. Rejected requests log nothing.
+</details>
+
+<details>
+<summary><b>Unique index as the source of truth for usernames</b></summary>
+
+The "username taken?" pre-check is only a fast path. The unique index decides, and a unique-violation is caught and
+turned into `409`. That closes the check-then-insert race, the same family of bug as the overbooking one.
+</details>
+
+<details>
+<summary><b>Enums stored as text</b></summary>
+
+`'Confirmed'`, not `1`: readable data, and reordering members can't corrupt it. The cost: renaming a member now needs
+a data migration.
+</details>
+
+<details>
+<summary><b>Reports: one definition of "in the window"</b></summary>
+
+Confirmed bookings with `StartTime >= from AND StartTime < to`, in UTC. An empty window returns
+`{ bookingCount: 0, averageMinutes: null }`, never an error and never a fake zero. Per-day results are zero-filled in
+C#, because SQL only returns days that have rows. A partial covering index
+(`start_time WHERE status = 'Confirmed' INCLUDE (resource_id, end_time)`) backs them. It is not benchmarked yet, so no
+speed-up is claimed.
+</details>
+
+<details>
+<summary><b>Notifications live in their own schema, with no FK to users</b></summary>
+
+A separate `DbContext` and schema (`notifications`) in the same database, owned by the worker's data library. No
+foreign key to `users`: the two contexts migrate independently, and users are only soft-deleted anyway. The
+`user_contacts` view is the one deliberate coupling, and it fails loudly at migration time if `users.email` ever
+changes.
+</details>
+
+---
+
+## 🧪 Testing
+
+```bash
+docker info                     # the backend suite needs Docker
+dotnet test                     # ~480 tests, one shared PostgreSQL container
+cd web && npm test              # ~100 tests, no Docker needed
+```
+
+**Why a real database?** EF Core's InMemory provider has no transactions and no row locks. It would have passed the
+290-bookings bug without blinking. So everything transactional runs against **real PostgreSQL** via Testcontainers.
+
+```mermaid
+flowchart TB
+    subgraph fast["⚡ Fast, no Docker"]
+        unit["Controller tests (Moq)<br/>status mapping, validation"]
+        val["Validator tests"]
+        webt["Web: Vitest + RTL + MSW<br/>bell, filters, cancel rules, auth refresh"]
+    end
+    subgraph pg["🐘 Real PostgreSQL (Testcontainers)"]
+        svc["Service tests<br/>overlap, capacity, waitlist, reports, audit"]
+        conc["Concurrency tests<br/>racing tasks: exactly capacity succeed"]
+        work["Worker tests<br/>idempotent inserts, email sent once"]
+        integ["Integration tests (WebApplicationFactory)<br/>401 / 403 / ownership 404 / tampered tokens /<br/>published events / wire format"]
+    end
+    load["🔥 NBomber load test<br/>(manual, against a live API)"]
+```
+
+**Techniques worth stealing:**
+- 🧍 **Isolation by data, not by database.** One container for the whole run; every test creates its own users and
+  resources, and tests that sweep a whole table use their own far-past "era" (calendar year 1001, 1002, …).
+- 🏁 **A starting gate for races.** Racing tasks wait on one `TaskCompletionSource`, each with its own `DbContext`,
+  so they really do hit the database together.
+- ✅ **A control before every negative assertion.** The owner succeeds *first*, so a later `404` can only mean
+  "not yours", not "the route is broken".
+- 🧬 **Mutation checks.** New tests are verified by deliberately breaking the code and watching them fail.
+- 📡 **No broker in tests.** The API's RabbitMQ transport is disabled in the test host; Wolverine's message tracking
+  still records what *would* be sent, so tests assert the right event goes to the right exchange (and that an owner
+  cancelling their own booking sends nothing).
+
+---
+
+## 💻 Running it locally (without Docker)
+
+<details>
+<summary><b>API + worker with <code>dotnet run</code></b></summary>
+
+You need the .NET 10 SDK and PostgreSQL. RabbitMQ and Mailpit are easiest from compose:
+
+```bash
+docker compose up -d rabbitmq mailpit
+```
+
+**Secrets** go in `dotnet user-secrets`, never in `appsettings.json`:
+
+```bash
+# API
+cd BookingApi
+dotnet user-secrets set "ConnectionStrings:DefaultConnection" "Host=localhost;Port=5432;Database=bookingapi;Username=<user>;Password=<password>"
+dotnet user-secrets set "ConnectionStrings:RabbitMq" "amqp://<user>:<password>@localhost:5672"
+dotnet user-secrets set "JwtSettings:Key"           "<at least 32 random characters>"
+dotnet user-secrets set "JwtSettings:Issuer"        "bookingapi"
+dotnet user-secrets set "JwtSettings:Audience"      "bookingapi-clients"
+dotnet user-secrets set "JwtSettings:ExpiryMinutes" "15"
+
+# Worker (it also reads the notifications schema)
+cd ../BookingApi.Notifications
+dotnet user-secrets set "ConnectionStrings:DefaultConnection" "<same as above>"
+dotnet user-secrets set "ConnectionStrings:RabbitMq" "<same as above>"
+cd ..
+```
+
+**Schema** (API first: the notifications schema has a view over `users`):
+
+```bash
+dotnet tool install --global dotnet-ef
+dotnet ef database update --project BookingApi
+dotnet ef database update --project BookingApi.Notifications.Data
+```
+
+**Run:**
+
+```bash
+dotnet run --project BookingApi                  # http://localhost:5013, docs at /scalar/v1
+dotnet run --project BookingApi.Notifications    # the worker (SMTP → localhost:1025)
+
+CreateAdmin__Username=boss_01 CreateAdmin__Password='a-strong_password' CreateAdmin__Email=boss@example.com \
+  dotnet run --project BookingApi -- create-admin
+```
+
+> ⚠️ The local and compose stacks share one RabbitMQ. If the compose `worker` is running too, the two workers compete
+> for messages. Stop one of them.
+
+**`create-admin`** is idempotent: if an admin already exists it says so and exits `0`, so it's safe on every deploy.
+It never opens a port and never starts the background jobs.
+
+</details>
+
+---
+
+## 🚢 Deployment and CI
+
+```mermaid
+flowchart LR
+    push(["push / pull request"]) --> test["🧪 test<br/>dotnet build + test<br/>(Testcontainers)"]
+    push --> web["🌐 web<br/>lint · typecheck · test · build"]
+    test --> docker["🐳 docker<br/>build images:<br/>api · migrate · worker · web"]
+    web --> docker
+```
+
+- **`test`**: restore, Release build, and the full backend suite. GitHub's Ubuntu runners have Docker, so
+  Testcontainers just works.
+- **`web`**: `npm ci`, oxlint (warnings fail), type check, Vitest (run with `TZ=Asia/Kolkata`, because UTC runners hide
+  local-vs-UTC date bugs), production build.
+- **`docker`**: runs only if both pass, and builds every image the compose stack uses, so a broken Dockerfile fails CI
+  instead of `docker compose up`.
+
+Hosting is the next step (see the roadmap).
+
+---
+
+## 🤝 Known trade-offs
+
+Known and deliberate, listed so they're visible rather than discovered:
+
+| Trade-off | Why it's acceptable (for now) |
+|---|---|
+| `FOR UPDATE` serializes writers on one hot resource | That's the point; throughput on a single very popular resource is bounded |
+| Email is **at-least-once** | A crash between the SMTP send and `email_sent_at` resends one email. Better than losing it |
+| The bell **polls** every 30 s | Simple and robust; SignalR push is on the roadmap |
+| Dead letters are replayed with **SQL** | Wolverine's store is in Postgres; there's no admin UI for it yet |
+| `notifications.user_id` has **no FK** to users | Separate contexts migrate independently; users are only soft-deleted |
+| Usernames are **case-sensitive** | Matches the case-sensitive unique index |
+| Login timing can reveal whether a username exists | BCrypt only runs for real users |
+| `401` / `409` bodies are plain strings | Only validation failures use `ProblemDetails` |
+| Expiration vs withdraw at the exact start time | The outcome is consistent; which one wins isn't defined |
+| Two simultaneous `create-admin` runs with *different* usernames | No row to lock; `pg_advisory_xact_lock` would close it, not worth it for a one-off command |
+| Reports group by **UTC** day | Not the viewer's time zone |
+| No way to reactivate a resource yet | "Delete" is one-way; the UI says so |
+| Early `/api` calls can `502` right after `docker compose up` | nginx waits for the API container to *start*, not to be *ready*; no health check yet |
+
+---
+
+## 🔭 Roadmap
+
+**✅ Done:** JWT + rotating refresh cookies · roles + ownership · resources · bookings with proven concurrency
+safety · waitlist with promotion and expiration · audit log · admin reports · first-admin bootstrap · transactional
+outbox → RabbitMQ → worker · in-app inbox + email (Mailpit) with idempotent consumers and dead letters · notification
+bell · React app for every endpoint · Docker Compose · GitHub Actions CI
+
+**🔜 Next:**
+- 📡 **SignalR**: push the bell and live availability instead of polling
+- 🚦 **Redis cache + rate limiting** (`429` with `Retry-After` on login and booking)
+- ❤️ **Health endpoint**, so nginx and compose wait until the API is actually ready
+- ☁️ **Deploy**: a host, production secrets, an image registry, a CD step
+- 📈 **Benchmark** the reporting index with `EXPLAIN (ANALYZE, BUFFERS)`
+- 🐇 A RabbitMQ **vhost** per environment, so local and compose stop sharing queues
