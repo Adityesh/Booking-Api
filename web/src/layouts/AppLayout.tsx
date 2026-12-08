@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Link, NavLink, Outlet } from 'react-router'
+import { NotificationBell } from '@/components/NotificationBell'
 import { Button } from '@/components/ui/button'
 import { useAuth } from '@/auth/authContext'
 import { cn } from '@/lib/utils'
@@ -68,6 +69,7 @@ export function AppLayout() {
                 <span className="bg-muted text-muted-foreground ml-2 rounded px-1.5 py-0.5 text-xs">Admin</span>
               )}
             </span>
+            <NotificationBell />
             <ThemeToggle />
             <Button
               variant="outline"

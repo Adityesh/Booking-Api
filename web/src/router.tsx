@@ -11,6 +11,7 @@ import { LoginPage } from '@/pages/LoginPage'
 import { MyBookingsPage } from '@/pages/MyBookingsPage'
 import { MyWaitlistPage } from '@/pages/MyWaitlistPage'
 import { NotFoundPage } from '@/pages/NotFoundPage'
+import { NotificationsPage } from '@/pages/NotificationsPage'
 import { RegisterPage } from '@/pages/RegisterPage'
 import { ResourceDetailPage } from '@/pages/ResourceDetailPage'
 import { ResourcesPage } from '@/pages/ResourcesPage'
@@ -46,6 +47,7 @@ export const router = createBrowserRouter([
               { path: 'bookings', element: <MyBookingsPage /> },
               { path: 'bookings/:id', element: <BookingDetailPage /> },
               { path: 'waitlist', element: <MyWaitlistPage /> },
+              { path: 'notifications', element: <NotificationsPage /> },
               {
                 path: 'admin',
                 element: <RequireRole role="Admin" />,
