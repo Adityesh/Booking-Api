@@ -25,7 +25,11 @@ public class AuthorizationIntegrationTests(PostgresFixture fixture) : ApiTestBas
         { "GET", $"{Routes.Booking}/1" },
         { "POST", $"{Routes.Booking}/1/cancel" },
         { "GET", $"{Routes.Waitlist}/me" },
-        { "POST", $"{Routes.Waitlist}/1/withdraw" }
+        { "POST", $"{Routes.Waitlist}/1/withdraw" },
+        { "GET", $"{Routes.Notification}/me" },
+        { "GET", $"{Routes.Notification}/me/unread-count" },
+        { "POST", $"{Routes.Notification}/1/read" },
+        { "POST", $"{Routes.Notification}/read-all" }
     };
 
     // The routes only an Admin may call.
