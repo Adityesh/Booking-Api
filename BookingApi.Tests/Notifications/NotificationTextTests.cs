@@ -1,5 +1,6 @@
 using System.Globalization;
 using BookingApi.Contracts.Events;
+using BookingApi.Notifications.Data;
 using BookingApi.Notifications.Formatting;
 
 namespace BookingApi.Tests.Notifications;
@@ -87,5 +88,22 @@ public class NotificationTextTests
             CultureInfo.CurrentCulture = original;
             CultureInfo.CurrentUICulture = originalUi;
         }
+    }
+
+    // ---------- email subjects ----------
+
+    [Theory]
+    [InlineData(NotificationType.BookingCancelledByAdmin, "Your booking was cancelled")]
+    [InlineData(NotificationType.WaitlistEntryExpired, "Your waitlist request expired")]
+    [InlineData(NotificationType.WaitlistEntryPromoted, "Your waitlist request is now a booking")]
+    public void EmailSubject_HasOneSubjectPerType(NotificationType type, string expected) =>
+        Assert.Equal(expected, NotificationText.EmailSubject(type));
+
+    [Fact]
+    public void EmailSubject_CoversEveryNotificationType()
+    {
+        // A new enum member without a subject would only fail at runtime, in the worker, as a dead letter.
+        foreach (var type in Enum.GetValues<NotificationType>())
+            Assert.False(string.IsNullOrWhiteSpace(NotificationText.EmailSubject(type)));
     }
 }
