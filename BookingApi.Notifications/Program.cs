@@ -1,6 +1,7 @@
 using BookingApi.Contracts.Constants;
 using BookingApi.Notifications.Constants;
 using BookingApi.Notifications.Data;
+using BookingApi.Notifications.Email;
 using BookingApi.Notifications.Messages;
 using Microsoft.EntityFrameworkCore;
 using Wolverine;
@@ -18,6 +19,14 @@ builder.Services.AddDbContextWithWolverineIntegration<NotificationsDbContext>(o 
         o.UseNpgsql(connectionString, n => n.MigrationsHistoryTable("__EFMigrationsHistory", "notifications"))
         .UseSnakeCaseNamingConvention());
 
+// Fail at startup, not on the first email, when the SMTP settings are missing.
+builder.Services.AddOptions<SmtpSettings>()
+    .Bind(builder.Configuration.GetSection(SmtpSettings.SectionName))
+    .Validate(s => !string.IsNullOrWhiteSpace(s.Host) && s.Port > 0 && !string.IsNullOrWhiteSpace(s.From),
+        "Smtp:Host, Smtp:Port and Smtp:From must be configured")
+    .ValidateOnStart();
+builder.Services.AddSingleton<IEmailSender, SmtpEmailSender>();
+
 builder.UseWolverine(opts =>
 {
     opts.PersistMessagesWithPostgresql(connectionString, "wolverine_notifications");
@@ -33,7 +42,6 @@ builder.UseWolverine(opts =>
     opts.Policies.AutoApplyTransactions();
     opts.PublishMessage<SendNotificationEmail>().ToLocalQueue("notification-emails");
     opts.LocalQueue("notification-emails").UseDurableInbox();
-
 });
 
 var host = builder.Build();

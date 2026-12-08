@@ -81,9 +81,12 @@ services:
         condition: service_completed_successfully
       rabbitmq:
         condition: service_healthy
-    environment: *app-env
+    environment:
+      <<: *app-env                             # the shared settings, plus the worker's own below
+      Smtp__Host: mailpit                      # the service name; "localhost" would be the worker container itself
+      Smtp__Port: "1025"
     restart: unless-stopped
-    
+
   mailpit:
     image: axllent/mailpit:v1.34.1           # pinned, like postgres:17: an image update shouldn't change the stack silently
     restart: unless-stopped

@@ -1,5 +1,6 @@
 using System.Globalization;
 using BookingApi.Contracts.Events;
+using BookingApi.Notifications.Data;
 
 namespace BookingApi.Notifications.Formatting;
 
@@ -23,6 +24,15 @@ public static class NotificationText
     public static string WaitlistEntryPromoted(WaitlistEntryPromoted message) =>
         $"A place became free on {message.ResourceName}: your waitlist request for " +
         $"{FormatRange(message.StartTime, message.EndTime)} is now confirmed as booking #{message.BookingId}.";
+
+    // The email body is the stored sentence; only the subject is chosen here, from the stored type.
+    public static string EmailSubject(NotificationType type) => type switch
+    {
+        NotificationType.BookingCancelledByAdmin => "Your booking was cancelled",
+        NotificationType.WaitlistEntryExpired => "Your waitlist request expired",
+        NotificationType.WaitlistEntryPromoted => "Your waitlist request is now a booking",
+        _ => throw new ArgumentOutOfRangeException(nameof(type), type, "No email subject for this notification type")
+    };
 
     // "1 Dec 2026, 20:30–21:30 UTC", or with both dates when the range crosses midnight:
     // "1 Dec 2026, 23:00 – 2 Dec 2026, 01:00 UTC".
