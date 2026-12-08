@@ -34,6 +34,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\BookingApi.Contracts\BookingApi.Contracts.csproj" />
+    <ProjectReference Include="..\BookingApi.Notifications.Data\BookingApi.Notifications.Data.csproj" />
   </ItemGroup>
 
 </Project>
