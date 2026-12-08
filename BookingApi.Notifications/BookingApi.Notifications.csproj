@@ -5,10 +5,13 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UserSecretsId>dotnet-BookingApi.Notifications-0d30ac56-1185-429a-ba09-0464f9725a5f</UserSecretsId>
+    <DockerDefaultTargetOS>Linux</DockerDefaultTargetOS>
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="MailKit" Version="5.0.0" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.5" />
+    <PackageReference Include="WolverineFx.EntityFrameworkCore" Version="6.57.0" />
     <PackageReference Include="WolverineFx.Postgresql" Version="6.57.0" />
     <PackageReference Include="WolverineFx.RabbitMQ" Version="6.57.0" />
     <PackageReference Include="WolverineFx.RuntimeCompilation" Version="6.57.0" />
@@ -16,5 +19,12 @@
 
   <ItemGroup>
     <ProjectReference Include="..\BookingApi.Contracts\BookingApi.Contracts.csproj" />
+    <ProjectReference Include="..\BookingApi.Notifications.Data\BookingApi.Notifications.Data.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="..\.dockerignore">
+      <Link>.dockerignore</Link>
+    </Content>
   </ItemGroup>
 </Project>

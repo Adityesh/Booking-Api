@@ -1,5 +1,6 @@
 using BookingApi.Data;
 using BookingApi.Jobs;
+using BookingApi.Notifications.Data;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
@@ -64,15 +65,21 @@ public class ApiFactory : WebApplicationFactory<Program>
             // 1. Point the app at the test container. EF Core registers more than just DbContextOptions<T>;
             //    leaving the options-configuration descriptor behind makes two providers collide at runtime.
             //    It is matched by name so this file does not depend on the type's (internal-ish) namespace.
+            //    Both contexts: the API also reads the worker's notifications schema (NotificationsDbContext).
+            Type[] contexts = [typeof(AppDbContext), typeof(NotificationsDbContext)];
             var databaseDescriptors = services.Where(d =>
-                    d.ServiceType == typeof(DbContextOptions<AppDbContext>) ||
+                    (d.ServiceType.IsGenericType
+                     && d.ServiceType.GetGenericTypeDefinition() == typeof(DbContextOptions<>)
+                     && contexts.Contains(d.ServiceType.GenericTypeArguments[0])) ||
                     (d.ServiceType.IsGenericType
                      && d.ServiceType.GetGenericTypeDefinition().Name.StartsWith("IDbContextOptionsConfiguration")
-                     && d.ServiceType.GenericTypeArguments[0] == typeof(AppDbContext)))
+                     && contexts.Contains(d.ServiceType.GenericTypeArguments[0])))
                 .ToList();
             foreach (var descriptor in databaseDescriptors) services.Remove(descriptor);
 
             services.AddDbContext<AppDbContext>(options =>
+                options.UseNpgsql(_connectionString).UseSnakeCaseNamingConvention());
+            services.AddDbContext<NotificationsDbContext>(options =>
                 options.UseNpgsql(_connectionString).UseSnakeCaseNamingConvention());
 
             // 2. No expiration job. It sweeps once at startup using the real clock, against a database shared

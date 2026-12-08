@@ -5,6 +5,7 @@ using BookingApi.Contracts.Constants;
 using BookingApi.Contracts.Events;
 using BookingApi.Data;
 using BookingApi.Jobs;
+using BookingApi.Notifications.Data;
 using BookingApi.Service;
 using FluentValidation;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -69,6 +70,11 @@ public static class ConfigureService
                 options
                     .UseNpgsql(configuration.GetConnectionString("DefaultConnection"))
                     .UseSnakeCaseNamingConvention());
+            
+            services.AddDbContext<NotificationsDbContext>(options =>
+                options
+                    .UseNpgsql(configuration.GetConnectionString("DefaultConnection"), n => n.MigrationsHistoryTable("__EFMigrationsHistory", "notifications"))
+                    .UseSnakeCaseNamingConvention());
         }
 
         public void ConfigureScopedService()
@@ -82,6 +88,7 @@ public static class ConfigureService
             services.AddScoped<IAdminService, AdminService>();
             services.AddScoped<IRefreshTokenService, RefreshTokenService>();
             services.AddScoped<IEventOutbox, WolverineOutbox>();
+            services.AddScoped<INotificationService, NotificationService>();
         }
 
         public void ConfigureValidation()

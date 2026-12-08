@@ -26,6 +26,7 @@ public static class Routes
     public const string Booking = "/api/booking";
     public const string Waitlist = "/api/waitlist";
     public const string AuditLog = "/api/auditlog";
+    public const string Notification = "/api/notification";
 }
 
 public sealed record SeededUser(int Id, string Username);

@@ -1,6 +1,7 @@
 using Testcontainers.PostgreSql;
 using Microsoft.EntityFrameworkCore;
 using BookingApi.Data;
+using BookingApi.Notifications.Data;
 
 namespace BookingApi.Tests.Fixtures;
 
@@ -26,6 +27,13 @@ public class PostgresFixture : IAsyncLifetime
 
         await using var context = new AppDbContext(options);
         await context.Database.MigrateAsync(); // applies your real migrations
+
+        // The worker's schema lives in the same database (schema "notifications", its own history table).
+        await using var notifications = new NotificationsDbContext(new DbContextOptionsBuilder<NotificationsDbContext>()
+            .UseNpgsql(ConnectionString, n => n.MigrationsHistoryTable("__EFMigrationsHistory", "notifications"))
+            .UseSnakeCaseNamingConvention()
+            .Options);
+        await notifications.Database.MigrateAsync();
     }
 
     public async Task DisposeAsync() => await _container.DisposeAsync();
