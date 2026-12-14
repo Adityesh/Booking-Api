@@ -1,8 +1,17 @@
 using BookingApi.Dto.Admin;
 using BookingApi.Helpers;
 using BookingApi.Service;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Mvc;
 using Scalar.AspNetCore;
+
+if (args is ["healthcheck"])
+{
+    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+    var uri = HealthProbe.ReadyUri(Environment.GetEnvironmentVariable("ASPNETCORE_HTTP_PORTS"));
+    Environment.ExitCode = await HealthProbe.CheckAsync(http, uri) ? 0 : 1;
+    return;
+}
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -16,6 +25,7 @@ builder.Services.ConfigureScopedService();
 builder.Services.ConfigureValidation();
 builder.Services.ConfigureBackgroundServices();
 builder.Services.ConfigureAppOptions(builder.Configuration);
+builder.Services.ConfigureHealthChecks();
 builder.ConfigureMessaging();
 
 var app = builder.Build();
@@ -116,5 +126,15 @@ app.UseCors("AllowFrontend");
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
+
+app.MapHealthChecks("/health/live", new HealthCheckOptions()
+{
+    Predicate = _ => false,
+});
+
+app.MapHealthChecks("/health/ready", new HealthCheckOptions
+{
+    Predicate = healthCheck => healthCheck.Tags.Contains("ready")
+});
 
 app.Run();
