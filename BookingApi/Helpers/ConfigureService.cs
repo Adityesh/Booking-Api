@@ -110,6 +110,11 @@ public static class ConfigureService
                 .ValidateOnStart();
         }
 
+        public void ConfigureHealthChecks()
+        {
+            services.AddHealthChecks().AddDbContextCheck<AppDbContext>(tags: ["ready"]);
+        }
+
 
     }
 
