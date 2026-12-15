@@ -61,6 +61,23 @@ public static class ConfigureService
                         IssuerSigningKey = new SymmetricSecurityKey(
                             Encoding.UTF8.GetBytes(configuration["JwtSettings:Key"]!))
                     };
+                    options.Events = new JwtBearerEvents
+                    {
+                        // Browsers can't set an Authorization header on a WebSocket, so the SignalR client sends the
+                        // JWT as ?access_token=. Accepted for hubs only: URLs end up in logs and browser history.
+                        // When no token is set here, the handler reads the Authorization header as usual.
+                        OnMessageReceived = context =>
+                        {
+                            var accessToken = context.Request.Query["access_token"].ToString();
+                            if (!string.IsNullOrEmpty(accessToken) &&
+                                context.Request.Path.StartsWithSegments("/api/hubs"))
+                            {
+                                context.Token = accessToken;
+                            }
+
+                            return Task.CompletedTask;
+                        }
+                    };
                 });
         }
 
@@ -113,6 +130,11 @@ public static class ConfigureService
         public void ConfigureHealthChecks()
         {
             services.AddHealthChecks().AddDbContextCheck<AppDbContext>(tags: ["ready"]);
+        }
+
+        public void ConfigureSignalR()
+        {
+            services.AddSignalR();
         }
 
 
