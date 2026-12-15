@@ -150,13 +150,27 @@ public static class ConfigureService
             {
                 opts.PersistMessagesWithPostgresql(connectionString ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection is not configured"), "wolverine");
                 opts.UseEntityFrameworkCoreTransactions();
-                opts.UseRabbitMq(new Uri(rabbitMqUri ?? throw new InvalidOperationException("ConnectionStrings:RabbitMq is not configured"))).AutoProvision();
+                // One queue per API instance, so every instance gets every event and the one holding the user's
+                // SignalR connection can push it. A shared queue would hand each event to a single, random instance.
+                var notificationCreatedQueue = $"api.notification-created.{Environment.MachineName}";
+                opts.UseRabbitMq(new Uri(rabbitMqUri ?? throw new InvalidOperationException("ConnectionStrings:RabbitMq is not configured")))
+                    .AutoProvision()
+                    // Throwaway: a push missed while this instance is down is worthless, clients refetch on reconnect.
+                    .BindExchange(Exchanges.NotificationCreated).ToQueue(notificationCreatedQueue, queue =>
+                    {
+                        // Deleted when this instance disconnects; x-expires (ms) also removes it if no consumer ever
+                        // attached. Not IsDurable = false: RabbitMQ 4.4 refuses non-durable, non-exclusive queues.
+                        queue.AutoDelete = true;
+                        queue.Arguments["x-expires"] = (int)TimeSpan.FromMinutes(30).TotalMilliseconds;
+                    });
+                opts.ListenToRabbitQueue(notificationCreatedQueue);
                 opts.PublishMessage<BookingCancelledByAdmin>().ToRabbitExchange(Exchanges.BookingCancelledByAdmin)
                     .UseDurableOutbox();
                 opts.PublishMessage<WaitlistEntryExpired>().ToRabbitExchange(Exchanges.WaitlistEntryExpired)
                     .UseDurableOutbox();
                 opts.PublishMessage<WaitlistEntryPromoted>().ToRabbitExchange(Exchanges.WaitlistEntryPromoted)
                     .UseDurableOutbox();
+                
             });
         }
     }

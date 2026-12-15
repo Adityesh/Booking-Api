@@ -6,5 +6,5 @@ namespace BookingApi.Hubs;
 [Authorize]
 public class NotificationHub : Hub
 {
-    
+    public const string NotificationCreated = "notificationCreated";
 }
