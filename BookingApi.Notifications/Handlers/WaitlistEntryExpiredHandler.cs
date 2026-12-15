@@ -9,7 +9,7 @@ namespace BookingApi.Notifications.Handlers;
 
 public class WaitlistEntryExpiredHandler
 {
-    public async Task<SendNotificationEmail?> Handle(WaitlistEntryExpired message, Envelope envelope,
+    public async Task<OutgoingMessages> Handle(WaitlistEntryExpired message, Envelope envelope,
         NotificationsDbContext db, ILogger<WaitlistEntryExpiredHandler> logger,
         CancellationToken token)
     {
@@ -33,7 +33,11 @@ public class WaitlistEntryExpiredHandler
             message.RequestedStartTime, message.RequestedEndTime, message.OccurredAt,
             messageId, notificationId is null ? "skipped (duplicate)" : $"{notificationId} created");
 
-        // Cascaded: saved in this handler's transaction, delivered to the durable local queue after commit.
-        return notificationId is null ? null : new SendNotificationEmail(notificationId.Value);
+        // Duplicate delivery (ON CONFLICT skipped the insert): no email and no push.
+        if (notificationId is null) return [];
+
+        // Cascaded in this handler's transaction: the email goes to the durable local queue, NotificationCreated to
+        // RabbitMQ for the API's SignalR push. Both are sent only after the commit.
+        return [new SendNotificationEmail(notificationId.Value), new NotificationCreated(message.UserId, notificationId.Value)];
     }
 }

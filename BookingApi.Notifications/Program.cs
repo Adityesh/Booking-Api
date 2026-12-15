@@ -1,4 +1,5 @@
 using BookingApi.Contracts.Constants;
+using BookingApi.Contracts.Events;
 using BookingApi.Notifications.Constants;
 using BookingApi.Notifications.Data;
 using BookingApi.Notifications.Email;
@@ -42,6 +43,8 @@ builder.UseWolverine(opts =>
     opts.Policies.AutoApplyTransactions();
     opts.PublishMessage<SendNotificationEmail>().ToLocalQueue("notification-emails");
     opts.LocalQueue("notification-emails").UseDurableInbox();
+    opts.PublishMessage<NotificationCreated>().ToRabbitExchange(Exchanges.NotificationCreated)
+        .UseDurableOutbox();
 });
 
 var host = builder.Build();
