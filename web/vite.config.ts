@@ -20,7 +20,10 @@ export default defineConfig(({ mode }) => {
       proxy: {
         // Default: the compose API (HTTP only, so UseHttpsRedirection never redirects).
         // Pointing this at `dotnet run` (:5013) gets a 307 to https://localhost:7187 — a different origin.
-        '/api': env.API_PROXY_TARGET || 'http://localhost:8080',
+        '/api': {
+          target: env.API_PROXY_TARGET || 'http://localhost:8080',
+          ws: true, // the SignalR hub under /api/hubs; without it the WebSocket upgrade is not proxied
+        },
       },
     },
     test: {
