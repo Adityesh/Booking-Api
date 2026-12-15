@@ -2,6 +2,7 @@ using BookingApi.Contracts.Events;
 using BookingApi.Notifications.Data;
 using BookingApi.Notifications.Formatting;
 using BookingApi.Notifications.Handlers;
+using BookingApi.Notifications.Messages;
 using BookingApi.Tests.Fixtures;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -11,7 +12,8 @@ namespace BookingApi.Tests.Notifications;
 
 // Real Postgres (shared container): ON CONFLICT and the unique index on message_id only exist in a real database.
 // Handlers are called directly, without Wolverine, so these tests cover the handler code (who is notified, what is
-// stored, and that a redelivered envelope stores nothing new), not the transport or the transaction middleware.
+// stored, what is sent on, and that a redelivered envelope does neither again), not the transport or the transaction
+// middleware.
 // notifications.user_id has no FK, so each test uses its own fake user id (900_000_000+) and its own envelope ids,
 // and only ever reads rows it wrote.
 [Collection("Postgres")]
@@ -46,24 +48,24 @@ public class NotificationHandlerTests(PostgresFixture fixture)
         UserId: userId, WaitlistEntryId: 11, BookingId: 42, ResourceId: 1, ResourceName: "Room A",
         StartTime: Start, EndTime: End, OccurredAt: OccurredAt);
 
-    private async Task HandleAsync(BookingCancelledByAdmin message, Envelope envelope)
+    private async Task<OutgoingMessages> HandleAsync(BookingCancelledByAdmin message, Envelope envelope)
     {
         await using var db = CreateContext();
-        await new BookingCancelledByAdminHandler().Handle(message, envelope, db,
+        return await new BookingCancelledByAdminHandler().Handle(message, envelope, db,
             NullLogger<BookingCancelledByAdminHandler>.Instance, CancellationToken.None);
     }
 
-    private async Task HandleAsync(WaitlistEntryExpired message, Envelope envelope)
+    private async Task<OutgoingMessages> HandleAsync(WaitlistEntryExpired message, Envelope envelope)
     {
         await using var db = CreateContext();
-        await new WaitlistEntryExpiredHandler().Handle(message, envelope, db,
+        return await new WaitlistEntryExpiredHandler().Handle(message, envelope, db,
             NullLogger<WaitlistEntryExpiredHandler>.Instance, CancellationToken.None);
     }
 
-    private async Task HandleAsync(WaitlistEntryPromoted message, Envelope envelope)
+    private async Task<OutgoingMessages> HandleAsync(WaitlistEntryPromoted message, Envelope envelope)
     {
         await using var db = CreateContext();
-        await new WaitlistEntryPromotedHandler().Handle(message, envelope, db,
+        return await new WaitlistEntryPromotedHandler().Handle(message, envelope, db,
             NullLogger<WaitlistEntryPromotedHandler>.Instance, CancellationToken.None);
     }
 
@@ -81,6 +83,13 @@ public class NotificationHandlerTests(PostgresFixture fixture)
         Assert.Equal(text, row.Message);
         Assert.Equal(OccurredAt, row.CreatedAt); // the event's time, not the time it was handled
         Assert.Null(row.ReadAt);                 // new notifications are unread
+    }
+
+    private static void AssertEmailAndPush(OutgoingMessages sent, int userId, int notificationId)
+    {
+        Assert.Equal(2, sent.Count);
+        Assert.Equal(new SendNotificationEmail(notificationId), Assert.Single(sent.OfType<SendNotificationEmail>()));
+        Assert.Equal(new NotificationCreated(userId, notificationId), Assert.Single(sent.OfType<NotificationCreated>()));
     }
 
     // ---------- one notification per event, for the affected user ----------
@@ -182,5 +191,50 @@ public class NotificationHandlerTests(PostgresFixture fixture)
 
         var rows = await NotificationsForUserAsync(userId);
         Assert.Equal([first.Id, second.Id], rows.Select(r => r.MessageId));
+    }
+
+    // ---------- what is sent on: one email and one push per stored notification ----------
+    // The second half of each test is the redelivery: a duplicate must not email or push again.
+
+    [Fact]
+    public async Task BookingCancelledByAdmin_SendsOneEmailAndOnePush_AndNothingForADuplicate()
+    {
+        var userId = NextUserId();
+        var envelope = NewEnvelope();
+
+        var sent = await HandleAsync(Cancelled(userId), envelope);
+        var sentForDuplicate = await HandleAsync(Cancelled(userId), envelope);
+
+        var row = Assert.Single(await NotificationsForUserAsync(userId));
+        AssertEmailAndPush(sent, userId, row.Id);
+        Assert.Empty(sentForDuplicate);
+    }
+
+    [Fact]
+    public async Task WaitlistEntryExpired_SendsOneEmailAndOnePush_AndNothingForADuplicate()
+    {
+        var userId = NextUserId();
+        var envelope = NewEnvelope();
+
+        var sent = await HandleAsync(Expired(userId), envelope);
+        var sentForDuplicate = await HandleAsync(Expired(userId), envelope);
+
+        var row = Assert.Single(await NotificationsForUserAsync(userId));
+        AssertEmailAndPush(sent, userId, row.Id);
+        Assert.Empty(sentForDuplicate);
+    }
+
+    [Fact]
+    public async Task WaitlistEntryPromoted_SendsOneEmailAndOnePush_AndNothingForADuplicate()
+    {
+        var userId = NextUserId();
+        var envelope = NewEnvelope();
+
+        var sent = await HandleAsync(Promoted(userId), envelope);
+        var sentForDuplicate = await HandleAsync(Promoted(userId), envelope);
+
+        var row = Assert.Single(await NotificationsForUserAsync(userId));
+        AssertEmailAndPush(sent, userId, row.Id);
+        Assert.Empty(sentForDuplicate);
     }
 }

@@ -12,7 +12,7 @@
 ![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white)
 
-**ASP.NET Core API · React SPA · event-driven notifications worker · one `docker compose up`**
+**ASP.NET Core API · React SPA · event-driven worker · live updates over SignalR · one `docker compose up`**
 
 </div>
 
@@ -22,7 +22,7 @@
 
 Book rooms, equipment, anything with a capacity. When it's full, you join a waitlist and get booked
 automatically when a place frees up. When something changes that you didn't do yourself, a bell lights up in the
-app and an email lands in your inbox.
+open app, without a reload, and an email lands in your inbox.
 
 The interesting part isn't the CRUD. It's the stuff that usually breaks in production:
 
@@ -31,9 +31,10 @@ The interesting part isn't the CRUD. It's the stuff that usually breaks in produ
 | **Overbooking under concurrent load.** The first version accepted **290 bookings for 3 seats.** | `SELECT … FOR UPDATE` row lock. Now **exactly 3**, proven with an NBomber stress test and guarded by concurrency tests. [Read the story ↓](#-the-bug-that-made-this-project-290--3) |
 | **Sending a message *and* saving to the DB, atomically.** A crash in between loses one of them. | **Transactional outbox** (Wolverine + Postgres): the event is written in the same transaction as the booking change. [See the pipeline ↓](#-notifications-outbox--rabbitmq--worker) |
 | **Messages delivered twice.** RabbitMQ is at-least-once. | **Idempotent consumers**: `INSERT … ON CONFLICT DO NOTHING` on the message id, and an `email_sent_at` check before sending. |
+| **Live updates when the API runs as several instances.** The one that hears about an event may not be the one holding your connection. | **One RabbitMQ queue per API instance**: each instance gets every event and pushes to the users connected to it over SignalR. [Follow a push ↓](#-live-updates-worker--signalr--browser) |
 | **"Is this yours?" leaking which ids exist.** | **404, never 403**, for anything that isn't yours. |
 | **Tokens in `localStorage`**, readable by any injected script. | Access token **in memory**; refresh token in an **HttpOnly cookie**, rotated on every use, with reuse detection. |
-| **Tests that pass on a fake database.** | **Real PostgreSQL in Docker** (Testcontainers) for every test that touches transactions or locks. ~480 backend + ~100 frontend tests, green in CI. |
+| **Tests that pass on a fake database.** | **Real PostgreSQL in Docker** (Testcontainers) for every test that touches transactions or locks. ~510 backend + ~125 frontend tests, green in CI. |
 
 ---
 
@@ -46,6 +47,7 @@ The interesting part isn't the CRUD. It's the stuff that usually breaks in produ
 - [The bug that made this project: 290 → 3](#-the-bug-that-made-this-project-290--3)
 - [Waitlist: promotion and expiration](#-waitlist-promotion-and-expiration)
 - [Notifications: outbox → RabbitMQ → worker](#-notifications-outbox--rabbitmq--worker)
+- [Live updates: worker → SignalR → browser](#-live-updates-worker--signalr--browser)
 - [Authentication: short tokens, rotating cookies](#-authentication-short-tokens-rotating-cookies)
 - [The web app](#-the-web-app)
 - [API reference](#-api-reference)
@@ -84,14 +86,17 @@ flowchart LR
     mq -- "deliver" --> worker
     worker -- "notifications,<br/>inbox rows" --> db
     worker -- "SMTP" --> mail
+    worker -- "NotificationCreated" --> mq
+    mq -- "one queue per<br/>API instance" --> api
+    api -. "SignalR push 🔔<br/>(WebSocket, through nginx)" .-> user
     migrate -. "schema first" .-> db
 ```
 
 | Project | What it is |
 |---|---|
-| [`BookingApi`](BookingApi/) | The REST API: controllers, services, EF Core, the waitlist expiration job, the outbox |
+| [`BookingApi`](BookingApi/) | The REST API: controllers, services, EF Core, the waitlist expiration job, the outbox, the SignalR hub |
 | [`BookingApi.Contracts`](BookingApi.Contracts/) | The events shared by the API and the worker, and the exchange names |
-| [`BookingApi.Notifications`](BookingApi.Notifications/) | The worker: consumes events, writes the in-app inbox, sends email |
+| [`BookingApi.Notifications`](BookingApi.Notifications/) | The worker: consumes events, writes the in-app inbox, sends email, tells the API to push |
 | [`BookingApi.Notifications.Data`](BookingApi.Notifications.Data/) | The notifications `DbContext` and migrations (`notifications` schema), shared by the worker and the API |
 | [`BookingApi.Tests`](BookingApi.Tests/) | Unit, service, concurrency, worker and full-pipeline integration tests |
 | [`BookingApi.LoadTests`](BookingApi.LoadTests/) | NBomber stress test, the one that found the overbooking bug |
@@ -129,8 +134,8 @@ Then open:
 | http://localhost:15672 | 🐇 RabbitMQ management UI (credentials from `.env`) |
 | http://localhost:8080 | ⚙️ The API directly, for tools like curl |
 
-> 💡 **See the whole pipeline in action:** book a slot as a user, then cancel it as the admin. Within 30 seconds the
-> user's 🔔 bell shows **1**, and the email is waiting in Mailpit.
+> 💡 **See the whole pipeline in action:** book a slot as a user, then cancel it as the admin in another
+> browser. The user's 🔔 bell changes to **1** without a reload, and the email is waiting in Mailpit.
 
 <details>
 <summary><b>What happens on <code>docker compose up</code></b> (startup order)</summary>
@@ -150,12 +155,15 @@ flowchart TD
     migrate -- "exited 0" --> worker
     mq -- "healthy" --> api
     mq -- "healthy" --> worker
-    api --> web
+    api -- "healthy:<br/>/health/ready" --> web
     mail -. "SMTP target" .-> worker
 ```
 
 - **`migrate`** is a one-shot container that runs two EF Core **migration bundles** and exits. Nothing that needs the
   schema starts until it exits with `0`, so migrations never race between instances.
+- **nginx waits for a ready API**, not just a started one. `/health/live` says the process is up; `/health/ready` also
+  checks the database. RabbitMQ is left out on purpose: the outbox holds events while the broker is down, so the API
+  can still serve.
 - Every image is **multi-stage**: the SDK/Node image builds, and only the output is copied into a small runtime image
   that runs as a **non-root** user.
 - **No secret is baked into an image.** Everything arrives as environment variables from `.env` (git-ignored;
@@ -173,7 +181,7 @@ flowchart TD
 - Land on the **waitlist** if it's full, and get **booked automatically** if a place frees up
 - See upcoming and past bookings; cancel up to **2 hours** before the start
 - Withdraw from the waitlist
-- Get notified 🔔 in the app and 📧 by email when an admin cancels your booking, your waitlist request is promoted,
+- Get notified 🔔 live in the app and 📧 by email when an admin cancels your booking, your waitlist request is promoted,
   or it expires
 
 **As an admin** 🛡️
@@ -367,14 +375,18 @@ flowchart LR
         h1["Event handler<br/>INSERT notification<br/>ON CONFLICT DO NOTHING"]
         local[["local durable queue<br/>notification-emails"]]
         h2["Email handler<br/>skip if already sent →<br/>send → set email_sent_at"]
+        outbox2[("outbox<br/>wolverine_notifications")]
         inbox --> h1 -- "new row only" --> local --> h2
+        h1 -- "new row only" --> outbox2
     end
 
     outbox -- "relay after commit" --> ex1
     q --> inbox
     h1 -- "🔔 row" --> nt[("notifications.notifications")]
     h2 -- "SMTP" --> mp["📬 Mailpit"]
-    nt -- "GET /api/notification/me<br/>polled by the bell" --> ui["🌐 Web app"]
+    outbox2 -- "NotificationCreated" --> live["📡 live push<br/>(next section)"]
+    live -. "refetch!" .-> ui["🌐 Web app"]
+    nt -- "GET /api/notification/me" --> ui
 ```
 
 ### Why an outbox? The dual-write problem
@@ -403,6 +415,7 @@ sequenceDiagram
     alt new message
         DB-->>W: id 42
         W->>W: enqueue SendNotificationEmail(42)
+        W->>MQ: NotificationCreated(42), for the live push
         W->>DB: load notification 42 (email_sent_at is null?)
         W->>SMTP: send email
         W->>DB: email_sent_at = now
@@ -425,6 +438,44 @@ sequenceDiagram
 
 > 🧭 **Why audit logging *doesn't* use the queue:** an audit entry must commit with the action or not at all, so it is
 > written synchronously in the same transaction. Notifications can be a few seconds late; audit can't be missing.
+
+---
+
+## 📡 Live updates: worker → SignalR → browser
+
+The notification is already safe in the database. The push only tells an open page to go and look.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Browser
+    participant A as API (NotificationHub)
+    participant MQ as RabbitMQ
+    participant W as Worker
+    B->>A: open WebSocket /api/hubs/notifications
+    Note over A: connection belongs to user 7<br/>(id from the JWT)
+    W->>W: commit notification 42 for user 7
+    W->>MQ: NotificationCreated(user 7, id 42)
+    MQ->>A: a copy to every API instance
+    A-->>B: "notificationCreated" { notificationId: 42 }
+    Note over A: an instance without a connection<br/>for user 7 sends nothing
+    B->>A: GET unread count, plus the bookings / waitlist on screen
+    A-->>B: fresh data 🔔
+```
+
+- 🪶 **The push is a hint, not the data.** It carries only an id, and the page refetches through the normal API. One
+  code path reads notifications, ownership checks stay in one place, and a lost push can't leave wrong data on screen.
+- 🐇 **One queue per API instance**, all bound to the same fanout exchange. With a single shared queue, RabbitMQ would
+  give each event to *one* instance, often not the one holding the user's connection. It also means no Redis backplane
+  is needed for this. The queues delete themselves when their instance goes away.
+- 🧾 **Reliable up to the API, best effort after it.** The worker sends through its outbox, so a broker outage only
+  delays the push. The API stores nothing: if you're offline, the push is gone.
+- 🔄 **So the browser makes up for gaps.** It reconnects for as long as you're signed in and refetches after every gap.
+  If the connection stays down, the bell still polls every 2 minutes.
+- 🔑 **Auth on a WebSocket.** Browsers can't set an `Authorization` header there, so the JWT travels as
+  `?access_token=`. The API accepts that **only** under `/api/hubs`, and nginx keeps those URLs out of its access log.
+- ⏱️ **A connection doesn't outlive its token.** The server closes it when the JWT expires, and the client reconnects
+  with a fresh one. Signing out closes it at once.
 
 ---
 
@@ -481,9 +532,9 @@ flowchart LR
   under the right input, and the `201` booked vs `202` waitlisted outcomes. Components never parse response bodies.
 - 🔑 **Hierarchical query keys** in one file: one cancel refreshes the booking page *and* every list it appears in.
 - 🔗 **Filters and paging live in the URL** (`/admin/bookings?userId=7&page=2`): shareable, and the back button works.
-- 🔔 **Notification bell:** unread badge polled every 30 s (paused in background tabs), a dropdown that loads only
-  when opened, mark one / mark all as read, and a full `/notifications` page. When the count goes **up**, bookings
-  and waitlist are refetched too, because a notification means they changed.
+- 🔔 **Notification bell:** an unread badge updated live over [SignalR](#-live-updates-worker--signalr--browser), a
+  dropdown that loads only when opened, mark one / mark all as read, and a full `/notifications` page. A new
+  notification also refetches bookings and waitlist, because it means they changed.
 - 🕐 **Time:** the API speaks UTC with half-open windows; the UI shows local time and always sends `Z` timestamps.
 
 <details>
@@ -508,7 +559,7 @@ Set `API_PROXY_TARGET=http://localhost:5013` in `web/.env` to use an API started
 
 **Production serving** ([`web/nginx.conf`](web/nginx.conf)): SPA fallback to `index.html`, real `404`s for missing
 assets, a one-year `immutable` cache for hashed `/assets/`, `no-cache` for `index.html`, gzip, and `/api/` proxied to
-the API. Same origin, so no CORS.
+the API, with WebSocket upgrades for `/api/hubs/`. Same origin, so no CORS.
 
 </details>
 
@@ -517,7 +568,7 @@ the API. Same origin, so no CORS.
 ## 📖 API reference
 
 Interactive docs at **`/scalar/v1`** when the API runs in Development. Everything except register / login / refresh /
-logout needs `Authorization: Bearer <token>`.
+logout and the health checks needs `Authorization: Bearer <token>`.
 
 <details open>
 <summary><b>Endpoints</b></summary>
@@ -547,6 +598,8 @@ logout needs `Authorization: Bearer <token>`.
 | GET | `/api/reports/most-booked-resources` | admin | Top resources by bookings and hours (`top` 1–50) |
 | GET | `/api/reports/average-booking-duration` | admin | Average duration in a window |
 | GET | `/api/reports/bookings-per-day` | admin | Per-day counts, zero-filled |
+| WebSocket | `/api/hubs/notifications` | user | SignalR hub; sends `notificationCreated` with `{ "notificationId": n }` |
+| GET | `/health/live`, `/health/ready` | anyone | Process is up / can also reach the database (on `:8080`, not through nginx) |
 
 </details>
 
@@ -626,8 +679,8 @@ changes.
 
 ```bash
 docker info                     # the backend suite needs Docker
-dotnet test                     # ~480 tests, one shared PostgreSQL container
-cd web && npm test              # ~100 tests, no Docker needed
+dotnet test                     # ~510 tests, one shared PostgreSQL container
+cd web && npm test              # ~125 tests, no Docker needed
 ```
 
 **Why a real database?** EF Core's InMemory provider has no transactions and no row locks. It would have passed the
@@ -638,13 +691,13 @@ flowchart TB
     subgraph fast["⚡ Fast, no Docker"]
         unit["Controller tests (Moq)<br/>status mapping, validation"]
         val["Validator tests"]
-        webt["Web: Vitest + RTL + MSW<br/>bell, filters, cancel rules, auth refresh"]
+        webt["Web: Vitest + RTL + MSW<br/>bell, live connection, filters,<br/>cancel rules, auth refresh"]
     end
     subgraph pg["🐘 Real PostgreSQL (Testcontainers)"]
         svc["Service tests<br/>overlap, capacity, waitlist, reports, audit"]
         conc["Concurrency tests<br/>racing tasks: exactly capacity succeed"]
-        work["Worker tests<br/>idempotent inserts, email sent once"]
-        integ["Integration tests (WebApplicationFactory)<br/>401 / 403 / ownership 404 / tampered tokens /<br/>published events / wire format"]
+        work["Worker tests<br/>idempotent inserts, email sent once,<br/>one push per notification"]
+        integ["Integration tests (WebApplicationFactory)<br/>401 / 403 / ownership 404 / tampered tokens /<br/>published events / wire format /<br/>SignalR: who connects, who gets a push"]
     end
     load["🔥 NBomber load test<br/>(manual, against a live API)"]
 ```
@@ -660,6 +713,9 @@ flowchart TB
 - 📡 **No broker in tests.** The API's RabbitMQ transport is disabled in the test host; Wolverine's message tracking
   still records what *would* be sent, so tests assert the right event goes to the right exchange (and that an owner
   cancelling their own booking sends nothing).
+- 🔌 **Real SignalR clients in tests.** They connect over a WebSocket to the in-memory API. To prove user B did *not*
+  get user A's push, B is sent one of their own right after: it must be the first thing B receives. No waiting for a
+  timeout.
 
 ---
 
@@ -750,7 +806,8 @@ Known and deliberate, listed so they're visible rather than discovered:
 |---|---|
 | `FOR UPDATE` serializes writers on one hot resource | That's the point; throughput on a single very popular resource is bounded |
 | Email is **at-least-once** | A crash between the SMTP send and `email_sent_at` resends one email. Better than losing it |
-| The bell **polls** every 30 s | Simple and robust; SignalR push is on the roadmap |
+| A live push can be **lost** (offline, API restart) | The notification is in the database; the page refetches on reconnect, and polls every 2 minutes as a fallback |
+| The hub's JWT is in the **URL** | Browsers offer no header for WebSockets. It lives 15 minutes and is kept out of the access log, but nginx's *error* log can still contain it when the API is unreachable |
 | Dead letters are replayed with **SQL** | Wolverine's store is in Postgres; there's no admin UI for it yet |
 | `notifications.user_id` has **no FK** to users | Separate contexts migrate independently; users are only soft-deleted |
 | Usernames are **case-sensitive** | Matches the case-sensitive unique index |
@@ -760,7 +817,6 @@ Known and deliberate, listed so they're visible rather than discovered:
 | Two simultaneous `create-admin` runs with *different* usernames | No row to lock; `pg_advisory_xact_lock` would close it, not worth it for a one-off command |
 | Reports group by **UTC** day | Not the viewer's time zone |
 | No way to reactivate a resource yet | "Delete" is one-way; the UI says so |
-| Early `/api` calls can `502` right after `docker compose up` | nginx waits for the API container to *start*, not to be *ready*; no health check yet |
 
 ---
 
@@ -768,13 +824,12 @@ Known and deliberate, listed so they're visible rather than discovered:
 
 **✅ Done:** JWT + rotating refresh cookies · roles + ownership · resources · bookings with proven concurrency
 safety · waitlist with promotion and expiration · audit log · admin reports · first-admin bootstrap · transactional
-outbox → RabbitMQ → worker · in-app inbox + email (Mailpit) with idempotent consumers and dead letters · notification
-bell · React app for every endpoint · Docker Compose · GitHub Actions CI
+outbox → RabbitMQ → worker · in-app inbox + email (Mailpit) with idempotent consumers and dead letters · live
+notification bell over SignalR · health checks · React app for every endpoint · Docker Compose · GitHub Actions CI
 
 **🔜 Next:**
-- 📡 **SignalR**: push the bell and live availability instead of polling
+- 📡 **Live availability** over SignalR: free places update while you're looking at a resource
 - 🚦 **Redis cache + rate limiting** (`429` with `Retry-After` on login and booking)
-- ❤️ **Health endpoint**, so nginx and compose wait until the API is actually ready
 - ☁️ **Deploy**: a host, production secrets, an image registry, a CD step
 - 📈 **Benchmark** the reporting index with `EXPLAIN (ANALYZE, BUFFERS)`
 - 🐇 A RabbitMQ **vhost** per environment, so local and compose stop sharing queues

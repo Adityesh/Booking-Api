@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { RouterProvider } from 'react-router/dom'
 import { createAppQueryClient } from './api/queryClient'
 import { AuthProvider } from './auth/AuthProvider'
+import { NotificationListener } from './components/NotificationListener'
 import { Toaster } from './components/ui/sonner'
 import { router } from './router'
 import { ThemeProvider } from './theme/ThemeProvider'
@@ -18,6 +19,7 @@ createRoot(document.getElementById('root')!).render(
     <ThemeProvider>
       <QueryClientProvider client={queryClient}>
         <AuthProvider>
+          <NotificationListener />
           <RouterProvider router={router} />
           <Toaster position="top-center" />
         </AuthProvider>

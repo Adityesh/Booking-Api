@@ -1,5 +1,6 @@
 using BookingApi.Dto.Admin;
 using BookingApi.Helpers;
+using BookingApi.Hubs;
 using BookingApi.Service;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Mvc;
@@ -26,6 +27,7 @@ builder.Services.ConfigureValidation();
 builder.Services.ConfigureBackgroundServices();
 builder.Services.ConfigureAppOptions(builder.Configuration);
 builder.Services.ConfigureHealthChecks();
+builder.Services.ConfigureSignalR();    
 builder.ConfigureMessaging();
 
 var app = builder.Build();
@@ -136,5 +138,8 @@ app.MapHealthChecks("/health/ready", new HealthCheckOptions
 {
     Predicate = healthCheck => healthCheck.Tags.Contains("ready")
 });
+
+app.MapHub<NotificationHub>("/api/hubs/notifications",
+    options => options.CloseOnAuthenticationExpiration = true);
 
 app.Run();

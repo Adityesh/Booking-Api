@@ -40,7 +40,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signIn = useCallback(
     (response: AuthResponse) => {
       queryClient.clear()
-      setAccessToken(response.token)
+      setAccessToken(response.token, response.expiresAt)
       applyUser(toUser(response))
       setLastSignOut(null)
     },

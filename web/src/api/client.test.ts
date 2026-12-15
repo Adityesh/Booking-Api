@@ -1,7 +1,16 @@
 import { delay, http, HttpResponse } from 'msw'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { server } from '@/test/server'
-import { ApiError, client, onRefreshed, onUnauthorized, refreshSession, setAccessToken, unwrap } from './client'
+import {
+  ApiError,
+  client,
+  getFreshAccessToken,
+  onRefreshed,
+  onUnauthorized,
+  refreshSession,
+  setAccessToken,
+  unwrap,
+} from './client'
 
 // client.ts keeps the access token and the in-flight refresh at module level, like the running app. Every test starts
 // from a known token and leaves no listeners behind.
@@ -230,5 +239,71 @@ describe('refreshSession', () => {
     }
 
     expect(lockRequest).toHaveBeenCalledWith('bookingapi-refresh', expect.any(Function))
+  })
+})
+
+// What the SignalR connection asks for on every connect.
+describe('getFreshAccessToken', () => {
+  const expiresIn = (ms: number) => new Date(Date.now() + ms).toISOString()
+
+  it('returns the current token without a refresh while it is still valid', async () => {
+    const refresh = refreshReturns(() => HttpResponse.json(session('new-token')))
+    setAccessToken('old-token', expiresIn(60_000))
+
+    await expect(getFreshAccessToken()).resolves.toBe('old-token')
+    expect(refresh.count).toBe(0)
+  })
+
+  it.each([
+    ['has expired', -1_000],
+    ['is about to expire', 5_000],
+  ])('refreshes first when the token %s', async (_, ms) => {
+    const refresh = refreshReturns(() => HttpResponse.json(session('new-token')))
+    setAccessToken('old-token', expiresIn(ms))
+
+    await expect(getFreshAccessToken()).resolves.toBe('new-token')
+    // The refreshed token's own expiry is remembered, so asking again doesn't rotate the cookie again.
+    await expect(getFreshAccessToken()).resolves.toBe('new-token')
+    expect(refresh.count).toBe(1)
+  })
+
+  it('returns null without a refresh when nobody is signed in', async () => {
+    const refresh = refreshReturns(() => HttpResponse.json(session('new-token')))
+    const unauthorized = listen(onUnauthorized)
+    setAccessToken(null)
+
+    await expect(getFreshAccessToken()).resolves.toBeNull()
+    expect(refresh.count).toBe(0)
+    expect(unauthorized).not.toHaveBeenCalled()
+  })
+
+  it('ends the session when the refresh is refused', async () => {
+    refreshReturns(() => new HttpResponse(null, { status: 401 }))
+    const unauthorized = listen(onUnauthorized)
+    setAccessToken('old-token', expiresIn(-1_000))
+
+    await expect(getFreshAccessToken()).resolves.toBeNull()
+    expect(unauthorized).toHaveBeenCalledOnce()
+  })
+
+  it('does not report an expired session when the user signs out during the refresh', async () => {
+    refreshReturns(() => {
+      setAccessToken(null)
+      return new HttpResponse(null, { status: 401 })
+    })
+    const unauthorized = listen(onUnauthorized)
+    setAccessToken('old-token', expiresIn(-1_000))
+
+    await expect(getFreshAccessToken()).resolves.toBeNull()
+    expect(unauthorized).not.toHaveBeenCalled()
+  })
+
+  it('rejects, keeping the session, when the refresh cannot reach the server', async () => {
+    refreshReturns(() => HttpResponse.error())
+    const unauthorized = listen(onUnauthorized)
+    setAccessToken('old-token', expiresIn(-1_000))
+
+    await expect(getFreshAccessToken()).rejects.toMatchObject({ kind: 'network' })
+    expect(unauthorized).not.toHaveBeenCalled()
   })
 })
