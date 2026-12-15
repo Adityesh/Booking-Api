@@ -79,9 +79,12 @@ export const bookingQuery = (id: number) =>
     queryFn: ({ signal }) => unwrap(client.GET('/api/Booking/{id}', { params: { path: { id } }, signal })),
   })
 
+// Prefix of every waitlist query.
+export const waitlistKey = ['waitlist'] as const
+
 export const myWaitlistQuery = () =>
   queryOptions({
-    queryKey: ['waitlist', 'me'],
+    queryKey: [...waitlistKey, 'me'],
     queryFn: ({ signal }) => unwrap(client.GET('/api/Waitlist/me', { signal })),
   })
 
@@ -90,9 +93,10 @@ export type MyNotificationsQuery = NonNullable<paths['/api/Notification/me']['ge
 // Prefix of every notification query: marking one read changes the count and every list.
 export const notificationsKey = ['notifications'] as const
 
-// The bell polls this until SignalR pushes it (Phase 2). 30 s is the worst-case delay for a new notification; the
-// interval pauses while the tab is hidden (TanStack's default), and a focus refetch catches up on return.
-export const UNREAD_COUNT_POLL_MS = 30_000
+// The fallback for SignalR (see NotificationListener), which normally delivers within a second. 2 minutes is the
+// worst-case delay when the connection is down or a push is lost; the interval pauses while the tab is hidden
+// (TanStack's default), and a focus refetch catches up on return.
+export const UNREAD_COUNT_POLL_MS = 120_000
 
 export const unreadNotificationCountQuery = () =>
   queryOptions({

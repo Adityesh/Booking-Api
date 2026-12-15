@@ -8,7 +8,13 @@ import {
   useMarkNotificationRead,
   type NotificationItem,
 } from '@/api/notifications'
-import { allBookingsKey, myNotificationsQuery, notificationsKey, unreadNotificationCountQuery } from '@/api/queries'
+import {
+  allBookingsKey,
+  myNotificationsQuery,
+  notificationsKey,
+  unreadNotificationCountQuery,
+  waitlistKey,
+} from '@/api/queries'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -32,7 +38,7 @@ export function NotificationBell() {
   const [open, setOpen] = useState(false)
   const { data: unread } = useQuery(unreadNotificationCountQuery())
   const count = unread?.count ?? 0
-  // Only fetched while the menu is open: the polled count is enough to draw the badge.
+  // Only fetched while the menu is open: the unread count is enough to draw the badge.
   const recent = useQuery({ ...myNotificationsQuery({ Page: 1, PageSize: RECENT }), enabled: open })
   const markRead = useMarkNotificationRead()
   const markAll = useMarkAllNotificationsRead()
@@ -126,7 +132,8 @@ function NotificationMenuItem({ notification, onRead }: { notification: Notifica
 }
 
 // A notification means the worker reacted to a change in the user's data: a promotion created a booking, an admin
-// cancelled one, a waitlist entry expired. When the polled count goes UP, refetch what those events touch, so an open
+// cancelled one, a waitlist entry expired. NotificationListener refetches on a push; this covers a notification that
+// only polling found (connection down, push lost). When the count goes UP, refetch what those events touch, so an open
 // "My bookings" page doesn't keep showing the old state. Not on the first load (nothing is stale yet), and not when it
 // goes down (that is the user reading, which changes nothing else). `undefined` = not loaded yet, so the first real
 // count is a baseline, never an increase from 0.
@@ -139,7 +146,7 @@ function useRefreshOnNewNotification(count: number | undefined) {
     if (previous.current !== null && count > previous.current) {
       void queryClient.invalidateQueries({ queryKey: [...notificationsKey, 'list'] })
       void queryClient.invalidateQueries({ queryKey: allBookingsKey })
-      void queryClient.invalidateQueries({ queryKey: ['waitlist'] })
+      void queryClient.invalidateQueries({ queryKey: waitlistKey })
     }
     previous.current = count
   }, [count, queryClient])

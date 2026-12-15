@@ -117,11 +117,14 @@ export function fieldErrors(error: ApiError | null, field: string): readonly str
 // The access token lives only in this variable. What survives a reload is the refresh-token cookie (HttpOnly, so no
 // script can read it): on startup, and whenever the access token expires, refreshSession() trades it for a new one.
 let accessToken: string | null = null
+// When it expires, in epoch milliseconds. null = unknown, and then the token is assumed to be valid.
+let accessTokenExpiresAt: number | null = null
 const unauthorizedListeners = new Set<() => void>()
 const refreshedListeners = new Set<(session: AuthResponse) => void>()
 
-export function setAccessToken(token: string | null): void {
+export function setAccessToken(token: string | null, expiresAt?: string): void {
   accessToken = token
+  accessTokenExpiresAt = token && expiresAt ? Date.parse(expiresAt) : null
 }
 
 // Called when the session is over: a request got a 401 and refreshing failed too. Returns an unsubscribe function.
@@ -137,7 +140,7 @@ export function onRefreshed(listener: (session: AuthResponse) => void): () => vo
 }
 
 function endSession(): void {
-  accessToken = null
+  setAccessToken(null)
   unauthorizedListeners.forEach((listener) => listener())
 }
 
@@ -180,9 +183,26 @@ async function requestRefresh(): Promise<AuthResponse | null> {
   if (!response.ok) throw await toApiError(response)
 
   const session = (await response.json()) as AuthResponse
-  accessToken = session.token
+  setAccessToken(session.token, session.expiresAt)
   refreshedListeners.forEach((listener) => listener(session))
   return session
+}
+
+// A token this close to expiring could lapse on its way to the server.
+const EXPIRY_MARGIN_MS = 10_000
+
+// For connections that don't go through `client` and so have no 401 retry: the SignalR hub. Returns the current token,
+// refreshed first if it has expired (e.g. the laptop slept through AuthProvider's timer).
+//   null                     → nobody is signed in, or the session just ended
+//   rejects with an ApiError → the refresh got no answer or a 5xx; try again later
+export async function getFreshAccessToken(): Promise<string | null> {
+  if (!accessToken) return null
+  if (accessTokenExpiresAt === null || accessTokenExpiresAt - Date.now() > EXPIRY_MARGIN_MS) return accessToken
+
+  const session = await refreshSession()
+  // The user may have signed out during the refresh; that is not an expired session.
+  if (!session && accessToken) endSession()
+  return session?.token ?? null
 }
 
 // ---------- middleware ----------
